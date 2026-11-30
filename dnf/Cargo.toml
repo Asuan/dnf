@@ -7,7 +7,6 @@ license.workspace = true
 rust-version = "1.80"
 description = "Build and evaluate DNF (Disjunctive Normal Form) queries with a fluent API"
 repository = "https://github.com/Asuan/dnf"
-homepage = "https://github.com/Asuan/dnf"
 documentation = "https://docs.rs/dnf"
 readme = "../README.md"
 keywords = ["dnf", "query", "filter", "dsl", "expression"]

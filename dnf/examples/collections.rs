@@ -47,15 +47,15 @@ fn main() {
         .build();
     assert!(q.evaluate(&product));
 
-    // Query: tags STARTS WITH "electronics" (first element)
+    // STARTS WITH / ENDS WITH are string operators: they work on scalar string
+    // fields, not on collections. Use CONTAINS / ANY OF for collection values.
     let q = DnfQuery::builder()
-        .or(|c| c.and("tags", Op::STARTS_WITH, "electronics"))
+        .or(|c| c.and("name", Op::STARTS_WITH, "Smart"))
         .build();
     assert!(q.evaluate(&product));
 
-    // Query: tags ENDS WITH "fitness" (last element)
     let q = DnfQuery::builder()
-        .or(|c| c.and("tags", Op::ENDS_WITH, "fitness"))
+        .or(|c| c.and("name", Op::ENDS_WITH, "Watch"))
         .build();
     assert!(q.evaluate(&product));
 
@@ -83,11 +83,11 @@ fn main() {
         .build();
     assert!(q.evaluate(&product));
 
-    // Query: tags STARTS WITH "electronics" AND ratings ENDS WITH 5 AND name CONTAINS "Watch"
+    // Query: tags CONTAINS "electronics" AND ratings CONTAINS 5 AND name CONTAINS "Watch"
     let q = DnfQuery::builder()
         .or(|c| {
-            c.and("tags", Op::STARTS_WITH, "electronics")
-                .and("ratings", Op::ENDS_WITH, 5)
+            c.and("tags", Op::CONTAINS, "electronics")
+                .and("ratings", Op::CONTAINS, 5)
                 .and("name", Op::CONTAINS, "Watch")
         })
         .build();

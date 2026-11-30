@@ -1,7 +1,7 @@
 //! # DNF Query Library
 //!
 //! Build and evaluate DNF (Disjunctive Normal Form) queries against Rust structs.
-//! DNF queries are OR-ed ANDs: `(a AND b) OR (c AND d) OR ...`
+//! A DNF query is OR-ed ANDs: `(a AND b) OR (c AND d) OR ...`
 //!
 //! ## Quick Start
 //!
@@ -22,8 +22,8 @@
 //!
 //! ## Validation
 //!
-//! The builder API doesn't check field names at compile time — typos silently return `false`.
-//! Use `validate()` to catch mistakes early:
+//! The builder doesn't check field names at compile time — typos silently return
+//! `false`. Use `validate()` to catch them early:
 //!
 //! ```rust
 //! # use dnf::{DnfEvaluable, DnfQuery, Op};
@@ -36,7 +36,7 @@
 //!     .build();
 //! ```
 //!
-//! Or use the parser — it validates automatically (requires the `parser` feature):
+//! Or use the parser, which validates automatically (requires the `parser` feature):
 //!
 //! ```rust
 //! # use dnf::{DnfEvaluable, DnfQuery};
@@ -147,11 +147,15 @@
 //! |----------|-------|
 //! | Integers | `i8`–`i64`, `isize`, `u8`–`u64`, `usize` |
 //! | Floats | `f32`, `f64` |
-//! | Strings | `String`, `&str`, `Box<str>`, `Cow<str>` |
+//! | Strings | `String`, `Box<str>`, `Cow<str>` |
 //! | Other | `bool` |
 //! | Collections | `Vec<T>`, `HashSet<T>` |
 //! | Maps | `HashMap<String, V>`, `BTreeMap<String, V>` |
 //! | Wrappers | `Option<T>` |
+//!
+//! `CONTAINS` / `STARTS WITH` / `ENDS WITH` operate on scalar string fields;
+//! on collections `CONTAINS` tests exact element membership and the prefix/suffix
+//! operators are not supported.
 //!
 //! ## Manual Implementation
 //!
@@ -184,6 +188,7 @@ mod operator;
 #[cfg(feature = "parser")]
 pub(crate) mod parser;
 mod query;
+mod validated;
 mod value;
 
 /// Fluent builder for [`DnfQuery`].
@@ -201,6 +206,13 @@ pub use operator::Op;
 pub use operator::{BaseOperator, ComparisonOrdering};
 /// Public query types: a [`Condition`] groups into a [`Conjunction`], conjunctions into a [`DnfQuery`].
 pub use query::{Condition, Conjunction, DnfQuery};
+/// Marker for a builder or query that has passed validation against a target type.
+pub use validated::Validated;
+
+/// Builder for a single conjunction (an *AND* clause).
+pub use builder::ConjunctionBuilder;
+/// Field element that can be compared against a [`Value`].
+pub use value::DnfValue;
 /// Typed value used inside a [`Condition`].
 pub use value::Value;
 /// Largest integer that round-trips exactly through an [`f64`].
@@ -212,9 +224,8 @@ pub use dnf_derive::DnfEvaluable;
 
 /// Classifies a field by how it must be evaluated against a query.
 ///
-/// Returned as part of [`FieldInfo`] so the parser and validator can reject
-/// queries that mix incompatible operators with a field's shape (for example,
-/// `@keys` on a scalar).
+/// Part of [`FieldInfo`], so the parser and validator can reject operators that do
+/// not fit a field's shape (for example, `@keys` on a scalar).
 ///
 /// # Examples
 ///
@@ -260,10 +271,10 @@ impl std::fmt::Display for FieldKind {
 
 /// Static metadata about one queryable field on a [`DnfEvaluable`] type.
 ///
-/// All members are `&'static str` or [`FieldKind`], so a `FieldInfo` is `Copy`
-/// and can be returned by `const fn`. Construct via [`FieldInfo::new`] or
-/// [`FieldInfo::with_kind`]; read via the [`name`](Self::name) /
-/// [`field_type`](Self::field_type) / [`kind`](Self::kind) accessors.
+/// All members are `&'static str` or [`FieldKind`], so a `FieldInfo` is `Copy` and
+/// `const`-returnable. Construct via [`FieldInfo::new`] or [`FieldInfo::with_kind`];
+/// read via the [`name`](Self::name) / [`field_type`](Self::field_type) /
+/// [`kind`](Self::kind) accessors.
 ///
 /// # Examples
 ///
@@ -327,9 +338,9 @@ impl std::fmt::Display for FieldInfo {
 
 /// Types that can be evaluated against a [`DnfQuery`].
 ///
-/// Normally derived with `#[derive(DnfEvaluable)]`. Implement manually for
-/// computed fields, custom value types, or types that the derive macro does not
-/// support (enums, types with non-`DnfField` fields, etc.).
+/// Normally derived with `#[derive(DnfEvaluable)]`. Implement manually for computed
+/// fields, custom value types, or types the derive macro does not support (enums,
+/// types with non-`DnfField` fields, etc.).
 ///
 /// # Examples
 ///
@@ -354,9 +365,8 @@ impl std::fmt::Display for FieldInfo {
 pub trait DnfEvaluable {
     /// Evaluates one condition against `self`.
     ///
-    /// Returns `true` if `field_name` exists and the comparison succeeds.
-    /// Returns `false` for unknown fields or type mismatches — *no* error is
-    /// raised, since a query that cannot match silently fails the row.
+    /// Returns `true` if `field_name` exists and the comparison succeeds. Unknown
+    /// fields and type mismatches return `false` without raising an error.
     ///
     /// # Examples
     ///
@@ -374,12 +384,10 @@ pub trait DnfEvaluable {
 
     /// Returns the field's value as a [`Value`] for custom-operator evaluation.
     ///
-    /// Standard operators use [`evaluate_field`](Self::evaluate_field) directly
-    /// without converting to [`Value`]; this method is only called for
-    /// custom operators registered through [`OpRegistry`].
-    ///
-    /// Returns `None` if the field does not exist. The default implementation
-    /// always returns `None`; the derive macro overrides it.
+    /// Only called for custom operators registered through [`OpRegistry`]; standard
+    /// operators use [`evaluate_field`](Self::evaluate_field) directly. Returns
+    /// `None` if the field does not exist. The default always returns `None`; the
+    /// derive macro overrides it.
     ///
     /// # Examples
     ///
@@ -400,8 +408,8 @@ pub trait DnfEvaluable {
 
     /// Returns metadata for every queryable field on the type.
     ///
-    /// Fields marked `#[dnf(skip)]` are excluded. The iterator does not
-    /// allocate — collect into a `Vec` if you need a snapshot.
+    /// Fields marked `#[dnf(skip)]` are excluded. The iterator does not allocate —
+    /// collect into a `Vec` for a snapshot.
     ///
     /// # Examples
     ///
@@ -416,19 +424,17 @@ pub trait DnfEvaluable {
     /// ```
     fn fields() -> impl Iterator<Item = FieldInfo>;
 
-    /// Returns the [`FieldKind`] of the field at `path`, or `None` if the
-    /// path does not name a known field.
+    /// Returns the [`FieldKind`] of the field at `path`, or `None` if `path` does
+    /// not name a known field.
     ///
-    /// `path` may be a dotted nested path (e.g., `address.city`). The
-    /// default implementation only validates the root segment; the derive
-    /// macro overrides this to recurse into nested struct fields, so a
-    /// typo such as `address.zity` is detected when `address` is annotated
-    /// with `#[dnf(nested)]`.
+    /// `path` may be a dotted nested path (e.g. `address.city`). The default only
+    /// validates the root segment; the derive macro overrides this to recurse into
+    /// nested struct fields, so a typo like `address.zity` is caught when `address`
+    /// is `#[dnf(nested)]`.
     ///
-    /// Iterator/map field boundaries (`Vec<T>`, `HashMap<K, V>`, …) are
-    /// treated as opaque: validation accepts the field's kind and stops
-    /// recursing, since trailing segments use runtime-interpreted syntax
-    /// such as `@values` or `["key"]`.
+    /// Iterator/map boundaries (`Vec<T>`, `HashMap<K, V>`, …) are opaque: validation
+    /// accepts the kind and stops recursing, since trailing segments use runtime
+    /// syntax such as `@values` or `["key"]`.
     ///
     /// # Examples
     ///
@@ -442,7 +448,7 @@ pub trait DnfEvaluable {
     /// assert_eq!(User::validate_field_path("missing"), None);
     /// ```
     fn validate_field_path(path: &str) -> Option<FieldKind> {
-        let root = path.split('.').next().unwrap_or(path);
+        let root = path.split_once('.').map_or(path, |(root, _)| root);
         Self::fields().find(|f| f.name() == root).map(|f| f.kind())
     }
 }

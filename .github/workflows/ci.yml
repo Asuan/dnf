@@ -106,3 +106,17 @@ jobs:
 
       - name: Test parser + derive
         run: cargo test --workspace --no-default-features --features "parser,derive"
+
+  msrv:
+    name: MSRV 1.80
+    needs: [ checks ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain 1.80
+        uses: dtolnay/rust-toolchain@1.80
+
+      - name: Check with MSRV
+        run: cargo check --workspace --all-targets --all-features

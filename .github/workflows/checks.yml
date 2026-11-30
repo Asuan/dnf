@@ -80,3 +80,24 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all --check
+
+  examples:
+    name: Examples
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      # Examples contain assertions; `cargo test` only compiles them.
+      - name: Run examples
+        run: |
+          cargo run --example derive
+          cargo run --example collections
+          cargo run --example hashmap
+          cargo run --example custom
+          cargo run --example custom_operators
+          cargo run --example parser --features parser
+          cargo run --example serialization --features "serde parser"

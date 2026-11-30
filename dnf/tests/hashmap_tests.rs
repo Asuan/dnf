@@ -5,8 +5,6 @@ use dnf::QueryBuilder;
 use dnf::{DnfEvaluable, DnfQuery, FieldKind, Op, Value};
 use std::collections::HashMap;
 
-// ==================== Basic HashMap Struct ====================
-
 #[derive(DnfEvaluable, Debug)]
 struct Document {
     title: String,
@@ -32,7 +30,6 @@ fn test_hashmap_at_key_equals() {
         metadata,
     };
 
-    // metadata["author"] == "Alice"
     let query = DnfQuery::builder()
         .or(|c| c.and("metadata", Op::EQ, Value::at_key("author", "Alice")))
         .build();
@@ -50,7 +47,6 @@ fn test_hashmap_at_key_not_equals() {
         metadata,
     };
 
-    // metadata["author"] != "Bob"
     let query = DnfQuery::builder()
         .or(|c| c.and("metadata", Op::NE, Value::at_key("author", "Bob")))
         .build();
@@ -66,7 +62,6 @@ fn test_hashmap_at_key_missing() {
         metadata,
     };
 
-    // metadata["author"] == "Alice" -> false (key doesn't exist)
     let query = DnfQuery::builder()
         .or(|c| c.and("metadata", Op::EQ, Value::at_key("author", "Alice")))
         .build();
@@ -82,7 +77,6 @@ fn test_hashmap_at_key_missing_not_equals() {
         metadata,
     };
 
-    // metadata["author"] != "Alice" -> true (missing key != anything)
     let query = DnfQuery::builder()
         .or(|c| c.and("metadata", Op::NE, Value::at_key("author", "Alice")))
         .build();
@@ -101,15 +95,12 @@ fn test_hashmap_at_key_numeric() {
         settings,
     };
 
-    // settings["timeout"] > 20
     let query = DnfQuery::builder()
         .or(|c| c.and("settings", Op::GT, Value::at_key("timeout", 20)))
         .build();
 
     assert!(query.evaluate(&config));
 }
-
-// ==================== Tests: Keys Access ====================
 
 #[test]
 fn test_hashmap_keys_contains() {
@@ -198,8 +189,6 @@ fn test_hashmap_keys_any_of() {
     assert!(query.evaluate(&doc));
 }
 
-// ==================== Tests: Values Access ====================
-
 #[test]
 fn test_hashmap_values_contains() {
     let mut metadata = HashMap::new();
@@ -262,8 +251,6 @@ fn test_hashmap_values_numeric() {
     assert!(query.evaluate(&config));
 }
 
-// ==================== Tests: FieldInfo ====================
-
 #[test]
 fn test_hashmap_field_kind() {
     let fields: Vec<_> = Document::fields().collect();
@@ -275,8 +262,6 @@ fn test_hashmap_field_kind() {
     assert_eq!(metadata_field.kind(), FieldKind::Map);
 }
 
-// ==================== Tests: Empty Maps ====================
-
 #[test]
 fn test_hashmap_empty_keys_contains() {
     let doc = Document {
@@ -284,7 +269,6 @@ fn test_hashmap_empty_keys_contains() {
         metadata: HashMap::new(),
     };
 
-    // metadata.@keys CONTAINS "author" -> false
     let query = DnfQuery::builder()
         .or(|c| c.and("metadata", Op::CONTAINS, Value::keys("author")))
         .build();
@@ -299,15 +283,12 @@ fn test_hashmap_empty_keys_not_contains() {
         metadata: HashMap::new(),
     };
 
-    // metadata.@keys NOT CONTAINS "author" -> true
     let query = DnfQuery::builder()
         .or(|c| c.and("metadata", Op::NOT_CONTAINS, Value::keys("author")))
         .build();
 
     assert!(query.evaluate(&doc));
 }
-
-// ==================== Tests: Complex Queries ====================
 
 #[test]
 fn test_hashmap_combined_with_scalar_fields() {
@@ -352,8 +333,6 @@ fn test_hashmap_or_with_keys_and_values() {
     assert!(query.evaluate(&doc));
 }
 
-// ==================== Tests: Value Display ====================
-
 #[test]
 fn test_value_display() {
     let at_key = Value::at_key("author", "Alice");
@@ -364,8 +343,6 @@ fn test_value_display() {
     assert!(keys.to_string().contains("keys"));
     assert!(values.to_string().contains("values"));
 }
-
-// ==================== Tests: Serde ====================
 
 #[cfg(feature = "serde")]
 #[test]
@@ -382,8 +359,6 @@ fn test_value_serde_roundtrip() {
         assert_eq!(value, parsed, "Roundtrip failed for: {:?}", value);
     }
 }
-
-// ==================== Parser Tests ====================
 
 #[cfg(feature = "parser")]
 mod parser_tests {
@@ -527,8 +502,6 @@ mod parser_tests {
     }
 }
 
-// ==================== Validate Tests ====================
-
 #[test]
 fn test_validate_map_field_with_map_value() {
     // Valid: map field with map target value
@@ -621,8 +594,6 @@ fn test_validate_unknown_field_fails() {
         _ => panic!("Expected UnknownField error, got {:?}", err),
     }
 }
-
-// ==================== Nested Field Validation Tests ====================
 
 #[derive(DnfEvaluable, Debug)]
 struct Address {
@@ -751,8 +722,9 @@ fn test_validate_error_types() {
 }
 
 #[test]
-fn test_validate_chained_api() {
-    // Validate returns Self for chaining
+fn test_validate_query_supports_inspection() {
+    // `Validated<DnfQuery>` dereferences to `DnfQuery`, so the checked query can
+    // still be inspected (but not modified).
     let query = DnfQuery::builder()
         .or(|c| c.and("title", Op::EQ, "README"))
         .build()

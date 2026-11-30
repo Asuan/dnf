@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `FloatArray` in `ALL OF` / `ANY OF`.
+- `Eq` + `Hash` for `Op`, `BaseOperator`, `ComparisonOrdering`.
+- `Op::with_inverse`.
+- `DnfError::MissingMapTarget` for a map field queried without a map target.
+- `Validated<T>` wrapper returned by `validate()`; `QueryBuilder::validate` and `DnfQuery::validate` now return it.
+- `DnfValue` and `ConjunctionBuilder` re-exported at the crate root.
+
+### Changed
+
+- `validate()` is terminal: `Validated<QueryBuilder>` only exposes `build`, so conditions cannot be added after validation.
+- Numeric equality/ordering is exact IEEE; `int`/`float` exact above 2^53.
+- `f32` fields compare in `f32` precision.
+- `CONTAINS` / `STARTS WITH` / `ENDS WITH` accept cross-type scalar operands.
+- Empty conjunctions are kept and evaluate to `true`.
+- `Value::*Set` `Display` sorts elements for deterministic output.
+- MSRV 1.80, checked in CI.
+- Fewer allocations in membership ops, the tokenizer, and nested-collection eval.
+
+### Removed
+
+- `<` `>` `<=` `>=` `==` on collection fields; comparison operators reject collections.
+- `DnfError::InvalidOp`.
+
+### Fixed
+
+- `BETWEEN` float bounds: ceil lower, floor upper; `NaN` bound inapplicable; infinite bounds saturate.
+- Whole floats display with a decimal point (`100.0`).
+- `null` is never a string; string ops return false for `None`/`null` across `String`, `Box<str>`, `Cow<str>`.
+- A string no longer equals or orders against a collection's bracketed display.
+- Parser rejects non-finite/underflowing floats, falls back to `f64` on `u64` overflow for numeric fields, rejects lossy mixed arrays.
+- Derive validates nested field paths and attributes after `key = value`; nested-collection negation fixed.
+- Derive reports a spanned compile error instead of panicking on a malformed `#[dnf(iter = "...")]`.
+- Custom operators receive `Vec<&str>`, `Vec<Cow<str>>`, `Vec<Box<str>>`, and the matching `HashSet` types through `field_value`.
+- Parser reports the backslash's byte offset for `InvalidEscape`.
+- Parser reports `InvalidNumber` for Unicode identifier typos (`18é`, `18абв`) like `18abc`.
+- Incomplete multi-word operators (`name NOT`, `name STARTS`, …) report EOF.
+- Tokenizer skips all Unicode whitespace, matching `skip_whitespace`.
+
 ## 0.2.3 - 2026-10-05
 
 ### Changed

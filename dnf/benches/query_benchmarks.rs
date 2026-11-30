@@ -20,6 +20,7 @@ struct User {
     premium: bool,
     verified: bool,
     score: i32,
+    rating: f64,
     tags: Vec<String>,
     skill_scores: Vec<i32>,
     categories: HashSet<String>,
@@ -40,6 +41,7 @@ impl User {
             premium: true,
             verified: true,
             score: 85,
+            rating: 4.5,
             tags: vec![
                 "developer".to_string(),
                 "rust".to_string(),
@@ -121,6 +123,95 @@ fn bench_query_evaluation(c: &mut Criterion) {
 
     c.bench_function("eval_hashset_all_of", |b| {
         b.iter(|| black_box(&hashset_all_of).evaluate(black_box(&user)))
+    });
+}
+
+/// Benchmarks the *string scalar* membership path
+/// (`Op::scalar_str_any_of` / `Op::scalar_str_all_of`), i.e. a `String` field
+/// tested against a `StringArray` operand. This is the path where the
+/// throwaway `Value::from(field)` allocation was removed, so keep the operand
+/// small to keep the single per-call allocation a meaningful share of the work.
+fn bench_string_scalar_membership(c: &mut Criterion) {
+    let user = User::sample();
+
+    let scalar_in = DnfQuery::builder()
+        .or(|c| c.and("country", Op::ANY_OF, vec!["US", "CA"]))
+        .build();
+
+    let scalar_all_of = DnfQuery::builder()
+        .or(|c| c.and("country", Op::ALL_OF, vec!["US"]))
+        .build();
+
+    c.bench_function("eval_string_scalar_in", |b| {
+        b.iter(|| black_box(&scalar_in).evaluate(black_box(&user)))
+    });
+
+    c.bench_function("eval_string_scalar_all_of", |b| {
+        b.iter(|| black_box(&scalar_all_of).evaluate(black_box(&user)))
+    });
+}
+
+/// Benchmarks the numeric / bool scalar membership paths, which use the shared
+/// `iter_any_of` / `iter_all_of` machinery via a one-element scalar iterator.
+fn bench_numeric_scalar_membership(c: &mut Criterion) {
+    let user = User::sample();
+
+    let uint_in = DnfQuery::builder()
+        .or(|c| c.and("age", Op::ANY_OF, vec![25u64, 30]))
+        .build();
+    let int_all_of = DnfQuery::builder()
+        .or(|c| c.and("score", Op::ALL_OF, vec![85i64]))
+        .build();
+    let float_in = DnfQuery::builder()
+        .or(|c| c.and("rating", Op::ANY_OF, vec![4.5f64, 5.0]))
+        .build();
+    let bool_all_of = DnfQuery::builder()
+        .or(|c| c.and("premium", Op::ALL_OF, vec![true]))
+        .build();
+
+    c.bench_function("eval_scalar_uint_in", |b| {
+        b.iter(|| black_box(&uint_in).evaluate(black_box(&user)))
+    });
+    c.bench_function("eval_scalar_int_all_of", |b| {
+        b.iter(|| black_box(&int_all_of).evaluate(black_box(&user)))
+    });
+    c.bench_function("eval_scalar_float_in", |b| {
+        b.iter(|| black_box(&float_in).evaluate(black_box(&user)))
+    });
+    c.bench_function("eval_scalar_bool_all_of", |b| {
+        b.iter(|| black_box(&bool_all_of).evaluate(black_box(&user)))
+    });
+}
+
+/// Benchmarks `BETWEEN`, which resolves the range once into a typed pair of
+/// inclusive bounds before the field comparison.
+fn bench_between(c: &mut Criterion) {
+    let user = User::sample();
+
+    let int_between = DnfQuery::builder()
+        .or(|c| c.and("score", Op::BETWEEN, vec![80i64, 90]))
+        .build();
+    let uint_between = DnfQuery::builder()
+        .or(|c| c.and("age", Op::BETWEEN, vec![20u64, 30]))
+        .build();
+    let float_between = DnfQuery::builder()
+        .or(|c| c.and("rating", Op::BETWEEN, vec![4.0f64, 5.0]))
+        .build();
+    let int_not_between = DnfQuery::builder()
+        .or(|c| c.and("score", Op::NOT_BETWEEN, vec![80i64, 90]))
+        .build();
+
+    c.bench_function("eval_between_int", |b| {
+        b.iter(|| black_box(&int_between).evaluate(black_box(&user)))
+    });
+    c.bench_function("eval_between_uint", |b| {
+        b.iter(|| black_box(&uint_between).evaluate(black_box(&user)))
+    });
+    c.bench_function("eval_between_float", |b| {
+        b.iter(|| black_box(&float_between).evaluate(black_box(&user)))
+    });
+    c.bench_function("eval_not_between_int", |b| {
+        b.iter(|| black_box(&int_not_between).evaluate(black_box(&user)))
     });
 }
 
@@ -210,6 +301,9 @@ fn bench_parser(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_query_evaluation,
+    bench_string_scalar_membership,
+    bench_numeric_scalar_membership,
+    bench_between,
     bench_custom_op,
     bench_map_fields,
     bench_parser
@@ -219,6 +313,9 @@ criterion_group!(
 criterion_group!(
     benches,
     bench_query_evaluation,
+    bench_string_scalar_membership,
+    bench_numeric_scalar_membership,
+    bench_between,
     bench_custom_op,
     bench_map_fields
 );

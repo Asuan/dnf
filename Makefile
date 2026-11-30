@@ -9,7 +9,8 @@ CARGO ?= cargo
 .PHONY: help \
         ci checks \
         check clippy doc fmt fmt-fix \
-        test test-all \
+        test test-all examples \
+        msrv \
         features feat-default feat-none feat-serde feat-derive feat-parser-derive \
         bench \
         coverage \
@@ -26,14 +27,16 @@ help:
 	@echo "  make fmt-fix            - cargo fmt --all (apply formatting)"
 	@echo "  make test               - cargo test --workspace --all-features"
 	@echo "  make test-all           - test + full feature combinations matrix"
+	@echo "  make examples           - run all examples (they contain assertions)"
 	@echo "  make features           - run the feature combinations matrix"
 	@echo "  make bench              - cargo bench --all-features"
+	@echo "  make msrv               - check with Rust 1.80 (minimum supported rust version)"
 	@echo "  make coverage           - cargo llvm-cov, produces lcov.info"
 	@echo "  make install-tools      - install cargo-llvm-cov"
 
 # ---------------------------------------------------------------- aggregates
 
-ci: checks test-all
+ci: checks test-all examples
 
 checks: check clippy doc fmt
 
@@ -63,6 +66,16 @@ test:
 
 test-all: test features
 
+# Examples contain assertions but `cargo test` only compiles them, so run them.
+examples:
+	$(CARGO) run --example derive
+	$(CARGO) run --example collections
+	$(CARGO) run --example hashmap
+	$(CARGO) run --example custom
+	$(CARGO) run --example custom_operators
+	$(CARGO) run --example parser --features parser
+	$(CARGO) run --example serialization --features "serde parser"
+
 # Feature combinations matrix from ci.yml -> feature-combinations job.
 features: feat-default feat-none feat-serde feat-derive feat-parser-derive
 
@@ -90,6 +103,9 @@ coverage:
 
 bench:
 	$(CARGO) bench --all-features
+
+msrv:
+	$(CARGO) +1.80 check --workspace --all-targets --all-features
 
 # -------------------------------------------------------------- housekeeping
 

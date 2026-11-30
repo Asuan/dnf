@@ -9,11 +9,13 @@ A Rust library for building and evaluating [DNF (Disjunctive Normal Form)](https
 ## Why DNF?
 
 - **Type-safe**: derive macros generate the boilerplate
-- **Fast**: zero-copy evaluation, minimal allocations
+- **Fast**: iterator-based evaluation with no collection cloning
 - **Flexible**: rich operators, custom logic, nested structs
 - **Portable**: serialize queries with serde, parse from strings
 
 ## Quick Start
+
+String parsing requires the `parser` feature (`dnf = { version = "0.2", features = ["parser"] }`):
 
 ```rust
 use dnf::QueryBuilder;
@@ -40,7 +42,8 @@ assert!(query.evaluate(&user));
 
 ## Validation
 
-The builder API doesn't check field names at compile time. Use `validate()` to catch typos:
+The builder API doesn't check field names at compile time. Use `validate()` to catch typos
+before building — validation is terminal, so nothing can be added after it:
 
 ```rust
 let query = DnfQuery::builder()
@@ -49,7 +52,7 @@ let query = DnfQuery::builder()
     .build();
 ```
 
-Or use the parser — it validates automatically:
+Or use the parser (requires the `parser` feature) — it validates field names as it parses:
 
 ## Features
 
@@ -63,7 +66,7 @@ dnf = { version = "0.2.3", features = ["parser"] }  # + string parsing
 | Feature | What it does |
 |---------|--------------|
 | `derive` | `#[derive(DnfEvaluable)]` macro (default) |
-| `serde` | Serialization support |
+| `serde` | Serialization support (custom-operator registries are not serialized) |
 | `parser` | Parse queries from strings |
 
 Minimum supported Rust version: **1.80**.
@@ -74,7 +77,7 @@ Minimum supported Rust version: **1.80**.
 |----------|-------|
 | Integers | `i8`–`i64`, `isize`, `u8`–`u64`, `usize` |
 | Floats | `f32`, `f64` |
-| Strings | `String`, `&str`, `Box<str>`, `Cow<str>` |
+| Strings | `String`, `Box<str>`, `Cow<str>` |
 | Other | `bool` |
 | Collections | `Vec<T>`, `HashSet<T>` |
 | Maps | `HashMap<String, V>`, `BTreeMap<String, V>` |
@@ -92,6 +95,19 @@ Minimum supported Rust version: **1.80**.
 | Custom | `Op::custom("NAME")` |
 
 The builder uses `Op::ANY_OF` / `Op::NOT_ANY_OF`; in query strings these are written `IN` / `NOT IN`.
+
+Semantics depend on the field's shape:
+
+| Operator | Scalar field | Collection field | Map field |
+|---|---|---|---|
+| `==` / `!=` | value equality | exact match, only for a one-element collection | `Value::at_key` compares the entry at that key |
+| `>` `<` `>=` `<=` | ordering | not supported | not supported |
+| `CONTAINS` | substring match | exact element membership | key/value membership via `@keys` / `@values` |
+| `STARTS WITH` / `ENDS WITH` | prefix / suffix match | not supported | not supported |
+| `IN` (`ANY OF`) | value is one of the options | any element is one of the options | — |
+| `ALL OF` | value equals the single option | every option is present as an element | — |
+| `BETWEEN [min, max]` | inclusive range | not supported | not supported |
+| `Op::custom(NAME)` | registry predicate on the field value | registry predicate on the whole field | — |
 
 ## Collections & Range
 

@@ -73,7 +73,10 @@ impl OpRegistry {
     /// Set `novalue` to `true` for operators that take no right-hand value
     /// in the source query (e.g. `age IS_ADULT` instead of
     /// `age IS_ADULT 1`); the parser then accepts the bare operator name.
-    /// Re-registering an existing name replaces the previous entry.
+    /// For string parsing, `name` must be a single identifier starting with an
+    /// ASCII letter or `_` and containing only word characters; other names
+    /// register successfully but cannot be tokenized. Re-registering an
+    /// existing name replaces the previous entry.
     ///
     /// # Examples
     ///

@@ -35,7 +35,22 @@
 //! evaluation time. A category mismatch such as `count == "x"` on a numeric
 //! field is a parse-time [`DnfError::TypeMismatch`]. The same category check
 //! applies to array operands: `age IN ["a", "b"]` on a numeric field is
-//! rejected, while an empty array (`age IN []`) is accepted.
+//! rejected, while an empty array (`age IN []`) is accepted. A `null` operand
+//! skips the category check, so `age == null` parses on any field; ordering
+//! and `BETWEEN` accept `null` only on `Option<T>` fields.
+//!
+//! # Limitations
+//!
+//! - Dotted nested paths (`address.city`) are not accepted by the parser;
+//!   build them with the builder API instead.
+//! - Parentheses group only AND clauses. `(a OR b)` and `(a) AND (b)` are
+//!   rejected.
+//! - A map field without a map target (e.g. `meta == 5`) parses but evaluates
+//!   to `false`; use `@keys`, `@values`, or `["key"]`.
+//! - Only `IN` / `NOT IN` are accepted for membership; `ANY OF` is not a
+//!   query-string spelling.
+//! - Identifiers may contain Unicode letters but must start with an ASCII
+//!   letter or `_`. Whitespace uses `char::is_whitespace()` in the lexer.
 
 use crate::{DnfError, DnfQuery, FieldInfo};
 
@@ -59,11 +74,27 @@ where
     I: Iterator<Item = &'a str>,
     J: Iterator<Item = &'a str>,
 {
-    let custom_ops: Option<Vec<String>> =
-        custom_op_names.map(|iter| iter.map(|s| s.to_string()).collect());
-    let novalue_ops: Option<Vec<String>> =
-        novalue_ops.map(|iter| iter.map(|s| s.to_string()).collect());
-    let tokens = tokenize(query, custom_ops.as_deref())?;
-    let parser = Parser::new(tokens, fields, query.to_string(), novalue_ops.as_deref());
+    let custom_ops: Vec<&str> = custom_op_names
+        .map(|iter| iter.collect())
+        .unwrap_or_default();
+    let novalue_ops: Vec<&str> = novalue_ops.map(|iter| iter.collect()).unwrap_or_default();
+    let tokens = tokenize(
+        query,
+        if custom_ops.is_empty() {
+            None
+        } else {
+            Some(&custom_ops)
+        },
+    )?;
+    let parser = Parser::new(
+        tokens,
+        fields,
+        query.to_string(),
+        if novalue_ops.is_empty() {
+            None
+        } else {
+            Some(&novalue_ops)
+        },
+    );
     parser.parse()
 }

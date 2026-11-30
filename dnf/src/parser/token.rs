@@ -135,10 +135,10 @@ fn at_map_target(chars: &CharStream<'_>) -> bool {
 
 /// Skips whitespace and consumes an identifier.
 ///
-/// Returns the start position (or `fallback_pos` at end of input) and the identifier.
-fn read_keyword(chars: &mut CharStream<'_>, fallback_pos: usize) -> (usize, String) {
+/// Returns the start position (or `eof_pos` at end of input) and the identifier.
+fn read_keyword(chars: &mut CharStream<'_>, eof_pos: usize) -> (usize, String) {
     skip_whitespace(chars);
-    let start = chars.peek().map(|(p, _)| *p).unwrap_or(fallback_pos);
+    let start = chars.peek().map(|(p, _)| *p).unwrap_or(eof_pos);
     (start, read_word(chars))
 }
 
@@ -146,11 +146,11 @@ fn read_keyword(chars: &mut CharStream<'_>, fallback_pos: usize) -> (usize, Stri
 fn expect_keyword(
     chars: &mut CharStream<'_>,
     expected: &str,
-    fallback_pos: usize,
+    eof_pos: usize,
     input: &str,
     expected_label: &str,
 ) -> Result<(), DnfError> {
-    let (pos, word) = read_keyword(chars, fallback_pos);
+    let (pos, word) = read_keyword(chars, eof_pos);
     if word == expected {
         Ok(())
     } else {
@@ -169,11 +169,11 @@ fn expect_keyword(
 }
 
 /// Returns `true` if `name` is one of the registered custom operator names.
-fn is_custom_op_name(custom_op_names: Option<&[String]>, name: &str) -> bool {
-    custom_op_names.is_some_and(|ops| ops.iter().any(|op| op == name))
+fn is_custom_op_name(custom_op_names: Option<&[&str]>, name: &str) -> bool {
+    custom_op_names.is_some_and(|ops| ops.contains(&name))
 }
 
-/// Tokenize a query string into a vector of tokens paired with byte spans.
+/// Tokenizes a query string into a vector of tokens paired with byte spans.
 ///
 /// Each token carries the `start..end` byte range it occupies in `input`, so
 /// the parser can report accurate positions in its errors.
@@ -184,43 +184,44 @@ fn is_custom_op_name(custom_op_names: Option<&[String]>, name: &str) -> bool {
 /// * `custom_op_names` - Optional slice of custom operator names to recognize
 pub(crate) fn tokenize(
     input: &str,
-    custom_op_names: Option<&[String]>,
+    custom_op_names: Option<&[&str]>,
 ) -> Result<Vec<(Token, std::ops::Range<usize>)>, DnfError> {
-    // `input` is only materialized into an owned `String` on the cold error
-    // paths below, so a successful tokenize never clones the whole input.
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
+    // `input` is cloned only on cold error paths, never on success.
+    let mut tokens: Vec<(Token, std::ops::Range<usize>)> = Vec::new();
+    // Provisional span; backfilled once the token's extent is known.
+    macro_rules! push_token {
+        ($token:expr) => {
+            tokens.push(($token, 0..0))
+        };
+    }
     let mut chars = input.char_indices().peekable();
 
     while let Some((pos, ch)) = chars.next() {
-        // Each iteration below pushes at most one token; whitespace `continue`s
-        // and error arms `return`. The span is `start..(next unconsumed byte)`.
+        // Each iteration pushes at most one token; the span is `start..next unconsumed byte`.
         let start = pos;
-        let len_before = tokens.len();
         match ch {
-            // Skip whitespace
-            ' ' | '\t' | '\n' | '\r' => continue,
+            ch if ch.is_whitespace() => continue,
 
             // Delimiters
-            '(' => tokens.push(Token::LeftParen),
-            ')' => tokens.push(Token::RightParen),
-            '[' => tokens.push(Token::LeftBracket),
-            ']' => tokens.push(Token::RightBracket),
-            ',' => tokens.push(Token::Comma),
+            '(' => push_token!(Token::LeftParen),
+            ')' => push_token!(Token::RightParen),
+            '[' => push_token!(Token::LeftBracket),
+            ']' => push_token!(Token::RightBracket),
+            ',' => push_token!(Token::Comma),
 
             // Operators
             '=' => {
                 if chars.peek().map(|(_, c)| *c) == Some('=') {
                     chars.next();
-                    tokens.push(Token::Eq);
+                    push_token!(Token::Eq);
                 } else {
-                    tokens.push(Token::Eq);
+                    push_token!(Token::Eq);
                 }
             }
             '!' => {
                 if chars.peek().map(|(_, c)| *c) == Some('=') {
                     chars.next();
-                    tokens.push(Token::Ne);
+                    push_token!(Token::Ne);
                 } else {
                     return Err(DnfError::UnexpectedToken {
                         expected: "!=".to_string(),
@@ -233,31 +234,29 @@ pub(crate) fn tokenize(
             '>' => {
                 if chars.peek().map(|(_, c)| *c) == Some('=') {
                     chars.next();
-                    tokens.push(Token::Gte);
+                    push_token!(Token::Gte);
                 } else {
-                    tokens.push(Token::Gt);
+                    push_token!(Token::Gt);
                 }
             }
             '<' => {
                 if chars.peek().map(|(_, c)| *c) == Some('=') {
                     chars.next();
-                    tokens.push(Token::Lte);
+                    push_token!(Token::Lte);
                 } else {
-                    tokens.push(Token::Lt);
+                    push_token!(Token::Lt);
                 }
             }
 
             // Map target syntax: .@keys, .@values
             '.' => {
                 if chars.peek().map(|(_, c)| *c) == Some(MAP_SIGIL) {
-                    chars.next(); // consume the sigil
-
-                    // Read the target name
+                    chars.next();
                     let target = read_word(&mut chars);
 
                     match target.as_str() {
-                        "keys" => tokens.push(Token::MapKeys),
-                        "values" => tokens.push(Token::MapValues),
+                        "keys" => push_token!(Token::MapKeys),
+                        "values" => push_token!(Token::MapValues),
                         _ => {
                             return Err(DnfError::UnexpectedToken {
                                 expected: "@keys or @values".to_string(),
@@ -282,9 +281,10 @@ pub(crate) fn tokenize(
                 let quote = ch;
                 let mut string = String::new();
                 let mut escaped = false;
+                let mut escape_start = pos;
                 let mut found_closing_quote = false;
 
-                for (escape_pos, ch) in chars.by_ref() {
+                for (char_pos, ch) in chars.by_ref() {
                     if escaped {
                         match ch {
                             'n' => string.push('\n'),
@@ -297,7 +297,7 @@ pub(crate) fn tokenize(
                             _ => {
                                 return Err(DnfError::InvalidEscape {
                                     escape: format!("\\{}", ch),
-                                    position: escape_pos,
+                                    position: escape_start,
                                     input: input.to_string(),
                                 });
                             }
@@ -305,8 +305,9 @@ pub(crate) fn tokenize(
                         escaped = false;
                     } else if ch == '\\' {
                         escaped = true;
+                        escape_start = char_pos;
                     } else if ch == quote {
-                        tokens.push(Token::String(string.into_boxed_str()));
+                        push_token!(Token::String(string.into_boxed_str()));
                         found_closing_quote = true;
                         break;
                     } else {
@@ -421,10 +422,9 @@ pub(crate) fn tokenize(
                     }
                 }
 
-                // A number cannot run directly into identifier characters
-                // (`18abc`), which would otherwise lex as a separate identifier.
+                // A number cannot run straight into identifier chars (`18abc`).
                 if let Some(&(id_pos, c)) = chars.peek() {
-                    if c.is_ascii_alphabetic() || c == '_' {
+                    if c.is_alphanumeric() || c == '_' {
                         return Err(DnfError::InvalidNumber {
                             value: number,
                             position: id_pos,
@@ -433,7 +433,7 @@ pub(crate) fn tokenize(
                     }
                 }
 
-                tokens.push(Token::Number(number.into_boxed_str()));
+                push_token!(Token::Number(number.into_boxed_str()));
             }
 
             // Identifiers and keywords (supports nested fields like user.name.first)
@@ -453,28 +453,23 @@ pub(crate) fn tokenize(
                     chars.next();
                 }
 
-                // Check for keywords (case-sensitive)
-                // Operators/keywords: UPPERCASE (AND, OR, CONTAINS, etc.)
-                // Constants: lowercase (true, false, null)
+                // Keywords are case-sensitive: operators UPPERCASE, constants lowercase.
                 match ident.as_str() {
-                    "AND" => tokens.push(Token::And),
-                    "OR" => tokens.push(Token::Or),
-                    "true" => tokens.push(Token::Boolean(true)),
-                    "false" => tokens.push(Token::Boolean(false)),
-                    "null" => tokens.push(Token::Null),
-                    // A registered custom operator takes precedence over the
-                    // built-in operator keywords below, so custom ops whose
-                    // names collide with a keyword (e.g. `BETWEEN`) survive the
-                    // text syntax. Structural tokens (`AND`/`OR`) and value
-                    // literals (`true`/`false`/`null`) above are never shadowed.
+                    "AND" => push_token!(Token::And),
+                    "OR" => push_token!(Token::Or),
+                    "true" => push_token!(Token::Boolean(true)),
+                    "false" => push_token!(Token::Boolean(false)),
+                    "null" => push_token!(Token::Null),
+                    // Registered custom ops shadow the built-in operator keywords below
+                    // (e.g. `BETWEEN`), but never the structural/value keywords above.
                     _ if is_custom_op_name(custom_op_names, &ident) => {
-                        tokens.push(Token::CustomOp(ident.into_boxed_str()));
+                        push_token!(Token::CustomOp(ident.into_boxed_str()));
                     }
-                    "CONTAINS" => tokens.push(Token::Contains),
-                    "IN" => tokens.push(Token::AnyOf), // IN is alias for ANY OF
-                    "BETWEEN" => tokens.push(Token::Between),
+                    "CONTAINS" => push_token!(Token::Contains),
+                    "IN" => push_token!(Token::AnyOf), // IN is alias for ANY OF
+                    "BETWEEN" => push_token!(Token::Between),
                     "NOT" => {
-                        let (next_word_pos, next_word) = read_keyword(&mut chars, pos);
+                        let (next_word_pos, next_word) = read_keyword(&mut chars, input.len());
                         if next_word.is_empty() {
                             return Err(DnfError::UnexpectedToken {
                                 expected:
@@ -486,38 +481,43 @@ pub(crate) fn tokenize(
                             });
                         }
                         match next_word.as_str() {
-                            "CONTAINS" => tokens.push(Token::NotContains),
-                            "IN" => tokens.push(Token::NotAnyOf), // NOT IN is alias for NOT ANY OF
-                            "BETWEEN" => tokens.push(Token::NotBetween),
+                            "CONTAINS" => push_token!(Token::NotContains),
+                            "IN" => push_token!(Token::NotAnyOf), // NOT IN is alias for NOT ANY OF
+                            "BETWEEN" => push_token!(Token::NotBetween),
                             "STARTS" => {
                                 expect_keyword(
                                     &mut chars,
                                     "WITH",
-                                    pos,
+                                    input.len(),
                                     input,
                                     "WITH (after NOT STARTS)",
                                 )?;
-                                tokens.push(Token::NotStartsWith);
+                                push_token!(Token::NotStartsWith);
                             }
                             "ENDS" => {
                                 expect_keyword(
                                     &mut chars,
                                     "WITH",
-                                    pos,
+                                    input.len(),
                                     input,
                                     "WITH (after NOT ENDS)",
                                 )?;
-                                tokens.push(Token::NotEndsWith);
+                                push_token!(Token::NotEndsWith);
                             }
                             "ALL" => {
-                                expect_keyword(&mut chars, "OF", pos, input, "OF (after NOT ALL)")?;
-                                tokens.push(Token::NotAllOf);
+                                expect_keyword(
+                                    &mut chars,
+                                    "OF",
+                                    input.len(),
+                                    input,
+                                    "OF (after NOT ALL)",
+                                )?;
+                                push_token!(Token::NotAllOf);
                             }
-                            // "NOT ANY" is not supported - use "NOT IN" instead
-                            // A registered custom operator may follow NOT, e.g.
-                            // `age NOT IS_ADULT`, yielding a negated custom op.
+                            // A custom op may follow NOT (e.g. `age NOT IS_ADULT`),
+                            // yielding a negated custom op. ("NOT ANY" is not a thing.)
                             _ if is_custom_op_name(custom_op_names, &next_word) => {
-                                tokens.push(Token::NotCustomOp(next_word.into_boxed_str()));
+                                push_token!(Token::NotCustomOp(next_word.into_boxed_str()));
                             }
                             _ => {
                                 return Err(DnfError::UnexpectedToken {
@@ -532,20 +532,31 @@ pub(crate) fn tokenize(
                         }
                     }
                     "STARTS" => {
-                        expect_keyword(&mut chars, "WITH", pos, input, "WITH (after STARTS)")?;
-                        tokens.push(Token::StartsWith);
+                        expect_keyword(
+                            &mut chars,
+                            "WITH",
+                            input.len(),
+                            input,
+                            "WITH (after STARTS)",
+                        )?;
+                        push_token!(Token::StartsWith);
                     }
                     "ENDS" => {
-                        expect_keyword(&mut chars, "WITH", pos, input, "WITH (after ENDS)")?;
-                        tokens.push(Token::EndsWith);
+                        expect_keyword(
+                            &mut chars,
+                            "WITH",
+                            input.len(),
+                            input,
+                            "WITH (after ENDS)",
+                        )?;
+                        push_token!(Token::EndsWith);
                     }
                     "ALL" => {
-                        expect_keyword(&mut chars, "OF", pos, input, "OF (after ALL)")?;
-                        tokens.push(Token::AllOf);
+                        expect_keyword(&mut chars, "OF", input.len(), input, "OF (after ALL)")?;
+                        push_token!(Token::AllOf);
                     }
-                    // "ANY" is not supported - use "IN" instead
-                    // ANY OF has been replaced by IN operator
-                    _ => tokens.push(Token::Identifier(ident.into_boxed_str())),
+                    // ANY is not a keyword; use IN instead.
+                    _ => push_token!(Token::Identifier(ident.into_boxed_str())),
                 }
             }
 
@@ -559,14 +570,14 @@ pub(crate) fn tokenize(
             }
         }
 
-        // Record the span of the token pushed by this iteration.
-        if tokens.len() > len_before {
-            let end = chars.peek().map(|(p, _)| *p).unwrap_or(input.len());
-            spans.push(start..end);
+        // Backfill the span of the token this iteration pushed.
+        let end = chars.peek().map(|(p, _)| *p).unwrap_or(input.len());
+        if let Some((_, span)) = tokens.last_mut() {
+            *span = start..end;
         }
     }
 
-    Ok(tokens.into_iter().zip(spans).collect())
+    Ok(tokens)
 }
 
 #[cfg(test)]
@@ -582,8 +593,46 @@ mod tests {
     /// Tokenizes `input` with `names` registered as custom operators,
     /// discarding spans.
     fn lex_custom(input: &str, names: &[&str]) -> Result<Vec<Token>, DnfError> {
-        let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-        tokenize(input, Some(&names)).map(|toks| toks.into_iter().map(|(t, _)| t).collect())
+        tokenize(input, Some(names)).map(|toks| toks.into_iter().map(|(t, _)| t).collect())
+    }
+
+    #[test]
+    fn test_tokenize_unicode_whitespace() {
+        // Whitespace policy: any `char::is_whitespace()` char is skipped,
+        // e.g. non-breaking space, ideographic space, line/paragraph separators.
+        let cases = vec![
+            (
+                "age\u{a0}>\u{2003}18",
+                vec![
+                    Token::Identifier("age".into()),
+                    Token::Gt,
+                    Token::Number("18".into()),
+                ],
+                "nbsp and em space",
+            ),
+            (
+                "age\u{2028}>\u{2029}18",
+                vec![
+                    Token::Identifier("age".into()),
+                    Token::Gt,
+                    Token::Number("18".into()),
+                ],
+                "line and paragraph separators",
+            ),
+            (
+                "name\u{3000}==\u{205f}\"alice\"",
+                vec![
+                    Token::Identifier("name".into()),
+                    Token::Eq,
+                    Token::String("alice".into()),
+                ],
+                "ideographic and medium spaces",
+            ),
+        ];
+        for (input, expected, desc) in cases {
+            let actual = lex(input).expect("should tokenize");
+            assert_eq!(actual, expected, "Failed: {}", desc);
+        }
     }
 
     #[test]
@@ -840,36 +889,47 @@ mod tests {
 
     #[test]
     fn test_tokenize_case_sensitive() {
-        // Operators are UPPERCASE, constants are lowercase
-        let tokens = lex("age > 18 AND premium == true").unwrap();
-        assert_eq!(tokens[3], Token::And, "AND should be recognized");
-        assert_eq!(tokens[6], Token::Boolean(true), "true should be recognized");
+        // Operators are UPPERCASE keywords, constants are lowercase; anything
+        // else lexes as an identifier.
+        //
+        // (input, idx, expected, desc)
+        let cases: Vec<(&str, usize, Token, &str)> = vec![
+            (
+                "age > 18 AND premium == true",
+                3,
+                Token::And,
+                "uppercase AND is a keyword",
+            ),
+            (
+                "age > 18 and premium == true",
+                3,
+                Token::Identifier("and".into()),
+                "lowercase 'and' is an identifier",
+            ),
+            (
+                "age > 18 AnD premium == true",
+                3,
+                Token::Identifier("AnD".into()),
+                "mixed-case 'AnD' is an identifier",
+            ),
+            (
+                "age > 18 AND premium == true",
+                6,
+                Token::Boolean(true),
+                "lowercase 'true' is the boolean constant",
+            ),
+            (
+                "age > 18 AND premium == TRUE",
+                6,
+                Token::Identifier("TRUE".into()),
+                "uppercase 'TRUE' is an identifier",
+            ),
+        ];
 
-        // Lowercase 'and' should be treated as identifier
-        let tokens = lex("age > 18 and premium == true").unwrap();
-        assert_eq!(
-            tokens[3],
-            Token::Identifier("and".into()),
-            "lowercase 'and' should be identifier"
-        );
-        assert_eq!(tokens[6], Token::Boolean(true), "true should still work");
-
-        // Uppercase 'TRUE' should be treated as identifier (constants are lowercase)
-        let tokens = lex("age > 18 AND premium == TRUE").unwrap();
-        assert_eq!(tokens[3], Token::And, "AND should be recognized");
-        assert_eq!(
-            tokens[6],
-            Token::Identifier("TRUE".into()),
-            "uppercase 'TRUE' should be identifier"
-        );
-
-        // Mixed case operators should be treated as identifiers
-        let tokens = lex("age > 18 AnD premium == true").unwrap();
-        assert_eq!(
-            tokens[3],
-            Token::Identifier("AnD".into()),
-            "mixed case 'AnD' should be identifier"
-        );
+        for (input, idx, expected, desc) in cases {
+            let tokens = lex(input).unwrap_or_else(|e| panic!("'{input}' should tokenize: {e:?}"));
+            assert_eq!(tokens[idx], expected, "Failed: {desc}");
+        }
     }
 
     #[test]
@@ -1246,6 +1306,161 @@ mod tests {
             let tokens = tokenize(input, None)
                 .unwrap_or_else(|e| panic!("Failed to tokenize '{}': {:?}", input, e));
             assert_eq!(tokens, expected, "Span mismatch for: {}", input);
+        }
+    }
+
+    #[test]
+    fn test_tokenize_spans_are_filled_in() {
+        // F5: tokens and spans live in one Vec, and each span is backfilled via
+        // `last_mut()`. Guard against a provisional (empty) span leaking through.
+        let input = "café NOT BETWEEN [1, 2] AND age >= 3";
+        let tokens = tokenize(input, None).expect("valid query");
+
+        for (token, span) in &tokens {
+            assert!(!span.is_empty(), "empty span for token {token:?}");
+            let text = &input[span.clone()];
+            assert_eq!(
+                text,
+                text.trim(),
+                "span {span:?} has surrounding whitespace: {text:?}"
+            );
+        }
+
+        assert_eq!(&input[tokens[0].1.clone()], "café");
+        assert_eq!(&input[tokens.last().unwrap().1.clone()], "3");
+    }
+
+    #[test]
+    fn test_tokenize_unicode_identifier_boundary() {
+        // A number cannot run straight into ANY identifier char (alphanumerics,
+        // including non-ASCII, or `_`), matching `read_word`'s continuation rule.
+        // Otherwise `18é` would tokenize as a number followed by junk and report
+        // UnexpectedToken instead of the InvalidNumber reported for `18abc`.
+        // (input, expected position of the offending char)
+        let cases = vec![("age == 18é", 9), ("age == 18абв", 9)];
+
+        for (input, expected_pos) in cases {
+            match tokenize(input, None) {
+                Err(DnfError::InvalidNumber { position, .. }) => {
+                    assert_eq!(position, expected_pos, "Wrong position for '{}'", input);
+                }
+                other => panic!("Expected InvalidNumber for '{}', got: {:?}", input, other),
+            }
+        }
+    }
+
+    #[test]
+    fn test_tokenize_incomplete_multiword_operators_report_eof() {
+        // Incomplete multi-word operators report the end-of-input position, not
+        // the position of the initiating keyword (e.g. NOT at EOF, not the NOT).
+        let cases = vec![
+            "name NOT",
+            "name NOT STARTS",
+            "name NOT ENDS",
+            "name NOT ALL",
+            "name STARTS",
+            "name ENDS",
+            "name ALL",
+        ];
+
+        for input in cases {
+            match tokenize(input, None) {
+                Err(DnfError::UnexpectedToken { position, .. }) => {
+                    assert_eq!(position, input.len(), "Wrong position for '{}'", input);
+                }
+                other => panic!("Expected UnexpectedToken for '{}', got: {:?}", input, other),
+            }
+        }
+    }
+
+    #[test]
+    fn test_tokenize_invalid_escape_arm() {
+        let result = tokenize(r#"name == "bad\x""#, None);
+        match result {
+            Err(DnfError::InvalidEscape {
+                escape, position, ..
+            }) => {
+                assert_eq!(escape, "\\x");
+                assert_eq!(position, 12);
+            }
+            other => panic!("Expected InvalidEscape, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_tokenize_bare_negation_arm() {
+        match tokenize("age ! b", None) {
+            Err(DnfError::UnexpectedToken {
+                found, position, ..
+            }) => {
+                assert_eq!(found, "!");
+                assert_eq!(position, 4);
+            }
+            other => panic!("Expected UnexpectedToken, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_tokenize_dot_without_at_arm() {
+        match tokenize("age == .", None) {
+            Err(DnfError::UnexpectedToken {
+                expected, position, ..
+            }) => {
+                assert!(expected.contains("@"));
+                assert_eq!(position, 7);
+            }
+            other => panic!("Expected UnexpectedToken, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_tokenize_unknown_map_target_arm() {
+        match tokenize("user.@unknown", None) {
+            Err(DnfError::UnexpectedToken {
+                expected,
+                found,
+                position,
+                ..
+            }) => {
+                assert!(expected.contains("@keys"));
+                assert_eq!(found, "@unknown");
+                assert_eq!(position, 4);
+            }
+            other => panic!("Expected UnexpectedToken, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_tokenize_invalid_char_fallback_arm() {
+        match tokenize("age # 18", None) {
+            Err(DnfError::UnexpectedToken {
+                found, position, ..
+            }) => {
+                assert_eq!(found, "#");
+                assert_eq!(position, 4);
+            }
+            other => panic!("Expected UnexpectedToken, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_tokenize_leading_minus_without_digit_arm() {
+        for (name, input, expected_pos) in [
+            ("minus at EOF", "x == -", 5),
+            ("minus before non-digit", "x == -a", 5),
+        ] {
+            match tokenize(input, None) {
+                Err(DnfError::InvalidNumber {
+                    value, position, ..
+                }) => {
+                    assert_eq!(value, "-", "Wrong value for '{}'", name);
+                    assert_eq!(position, expected_pos, "Wrong position for '{}'", name);
+                }
+                other => panic!(
+                    "Expected InvalidNumber for '{}' (input: {}), got: {:?}",
+                    name, input, other
+                ),
+            }
         }
     }
 }

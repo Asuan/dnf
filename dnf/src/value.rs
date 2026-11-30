@@ -3,8 +3,42 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
 
-/// Largest integer that round-trips exactly through an [`f64`].
+/// Largest integer such that every integer up to it is exactly representable as [`f64`].
 pub const MAX_SAFE_INTEGER_FOR_FLOAT: i64 = 1_i64 << f64::MANTISSA_DIGITS;
+
+/// `2^63`, the first power of two above [`i64::MAX`], as an [`f64`].
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+/// `2^64`, the first power of two above [`u64::MAX`], as an [`f64`].
+const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+
+/// Generates an exact integer-vs-[`f64`] ordering helper for one integer type.
+///
+/// Returns [`None`] only for NaN. Compares the full integer rather than widening
+/// it to [`f64`], so `2^53 + 1` orders above `Float(2^53)` instead of equal. An
+/// out-of-range `f` is handled first to keep `t as $int` from saturating; else
+/// integer parts compare and `f`'s fraction breaks a tie.
+macro_rules! impl_cmp_int_f64 {
+    ($name:ident, $int:ty, $below:expr, $above:expr) => {
+        #[inline]
+        fn $name(n: $int, f: f64) -> Option<Ordering> {
+            if f.is_nan() {
+                return None;
+            }
+            if f < $below {
+                return Some(Ordering::Greater);
+            }
+            if f >= $above {
+                return Some(Ordering::Less);
+            }
+            let t = f.trunc();
+            let ord = n.cmp(&(t as $int));
+            Some(ord.then_with(|| 0.0_f64.partial_cmp(&(f - t)).unwrap_or(Ordering::Equal)))
+        }
+    };
+}
+
+impl_cmp_int_f64!(cmp_i64_f64, i64, i64::MIN as f64, TWO_POW_63);
+impl_cmp_int_f64!(cmp_u64_f64, u64, 0.0, TWO_POW_64);
 
 // String types support cross-type comparisons via string representation.
 
@@ -13,7 +47,11 @@ impl PartialOrd<Value> for str {
     fn partial_cmp(&self, value: &Value) -> Option<Ordering> {
         match value {
             Value::String(s) => self.partial_cmp(s.as_ref()),
-            _ => self.partial_cmp(value.to_string_repr().as_ref()),
+            // Collections and `None` have no scalar string form, so a string
+            // must never order against them (see `as_comparable_str`).
+            _ => value
+                .as_comparable_str()
+                .and_then(|s| self.partial_cmp(s.as_ref())),
         }
     }
 }
@@ -55,10 +93,26 @@ macro_rules! impl_partial_ord_numeric {
     };
 }
 
-// i64, u64, f64 have manual implementations below.
+// i64, u64, f64, f32 have manual implementations below.
 impl_partial_ord_numeric!(i32, i16, i8, isize => i64);
 impl_partial_ord_numeric!(u32, u16, u8, usize => u64);
-impl_partial_ord_numeric!(f32 => f64);
+
+/// Orders an [`f32`] field against a query value in [`f32`] precision.
+///
+/// The operand is narrowed to [`f32`] rather than widening `self` to [`f64`], so
+/// the field is ordered in its declared precision, consistent with
+/// [`PartialEq<Value>`] for `f32`. See [`Op::scalar_f32`](crate::operator::Op).
+impl PartialOrd<Value> for f32 {
+    #[inline]
+    fn partial_cmp(&self, value: &Value) -> Option<Ordering> {
+        match value {
+            Value::Float(f) => self.partial_cmp(&(*f as f32)),
+            Value::Int(n) => self.partial_cmp(&(*n as f32)),
+            Value::Uint(u) => self.partial_cmp(&(*u as f32)),
+            _ => None,
+        }
+    }
+}
 
 // Bool type
 
@@ -75,19 +129,15 @@ impl PartialOrd<Value> for bool {
 
 /// A value used in a DNF query condition.
 ///
-/// Stores the right-hand side of every condition, including scalars,
-/// collections (arrays and sets), and map-target wrappers ([`AtKey`],
-/// [`Keys`], [`Values`]) that encode field access on
-/// [`HashMap`](std::collections::HashMap) /
+/// Holds the right-hand side of a condition: scalars, collections (arrays and
+/// sets), and map-target wrappers ([`AtKey`], [`Keys`], [`Values`]) for field
+/// access on [`HashMap`](std::collections::HashMap) /
 /// [`BTreeMap`](std::collections::BTreeMap) fields.
 ///
-/// Strings use [`Box<str>`] internally because queries are typically built
-/// once and evaluated many times. Use the [`From`] impls (or the `set_*`
-/// constructors below) to build values without naming the variants
-/// directly.
+/// Strings use [`Box<str>`] since queries are built once and evaluated often.
+/// Build values with the [`From`] impls or the `set_*` constructors.
 ///
-/// This enum is `#[non_exhaustive]`: new variants may be added in future
-/// versions without a major bump.
+/// `#[non_exhaustive]`: new variants may be added without a major bump.
 ///
 /// [`AtKey`]: Self::AtKey
 /// [`Keys`]: Self::Keys
@@ -215,8 +265,8 @@ pub enum Value {
 
     /// Map-targeted access at a specific key (`metadata["author"] == "Alice"`).
     ///
-    /// The first field is the map key; the second is the value to compare
-    /// against the entry stored at that key.
+    /// First field is the map key; second is the value compared against the entry
+    /// at that key.
     #[cfg_attr(
         feature = "serde",
         serde(
@@ -240,28 +290,26 @@ impl Value {
 
     /// Constructs an [`AtKey`](Self::AtKey) value addressing a specific map key.
     ///
-    /// Use this on map-typed fields to compare the entry at `key` against
-    /// `value`.
+    /// Use on map-typed fields to compare the entry at `key` against `value`.
     pub fn at_key(key: impl Into<Box<str>>, value: impl Into<Value>) -> Self {
         Value::AtKey(key.into(), Box::new(value.into()))
     }
 
     /// Constructs a [`Keys`](Self::Keys) value matching against map keys.
-    pub fn keys(value: impl Into<Value>) -> Self {
-        Value::Keys(Box::new(value.into()))
+    pub fn keys(pattern: impl Into<Value>) -> Self {
+        Value::Keys(Box::new(pattern.into()))
     }
 
     /// Constructs a [`Values`](Self::Values) value matching against map values.
-    pub fn values(value: impl Into<Value>) -> Self {
-        Value::Values(Box::new(value.into()))
+    pub fn values(pattern: impl Into<Value>) -> Self {
+        Value::Values(Box::new(pattern.into()))
     }
 
     /// Returns `true` if `self` is a map-targeted value.
     ///
     /// Map-targeted values ([`AtKey`](Self::AtKey), [`Keys`](Self::Keys),
-    /// [`Values`](Self::Values)) are only meaningful on map-typed fields and
-    /// are rejected by query validation when applied to scalar or iterable
-    /// fields.
+    /// [`Values`](Self::Values)) are only valid on map-typed fields; query
+    /// validation rejects them on scalar or iterable fields.
     ///
     /// # Examples
     ///
@@ -296,9 +344,8 @@ impl Value {
     /// Constructs a [`StringSet`](Self::StringSet) from any iterable of
     /// string-like values.
     ///
-    /// Sets are preferred over [`StringArray`](Self::StringArray) for
-    /// `ALL OF` / `ANY OF` operations because they offer O(1) membership
-    /// lookup instead of O(n) linear search.
+    /// Prefer a set over [`StringArray`](Self::StringArray) for `ALL OF` /
+    /// `ANY OF`: O(1) membership lookup instead of O(n) search.
     ///
     /// # Examples
     ///
@@ -319,8 +366,8 @@ impl Value {
 
     /// Constructs an [`IntSet`](Self::IntSet) from any iterable of [`i64`].
     ///
-    /// See [`string_set`](Self::string_set) for the rationale of using a set
-    /// over [`IntArray`](Self::IntArray).
+    /// See [`string_set`](Self::string_set) for why to prefer a set over
+    /// [`IntArray`](Self::IntArray).
     ///
     /// # Examples
     ///
@@ -340,8 +387,8 @@ impl Value {
 
     /// Constructs a [`UintSet`](Self::UintSet) from any iterable of [`u64`].
     ///
-    /// See [`string_set`](Self::string_set) for the rationale of using a set
-    /// over [`UintArray`](Self::UintArray).
+    /// See [`string_set`](Self::string_set) for why to prefer a set over
+    /// [`UintArray`](Self::UintArray).
     ///
     /// # Examples
     ///
@@ -361,8 +408,8 @@ impl Value {
 
     /// Constructs a [`BoolSet`](Self::BoolSet) from any iterable of [`bool`].
     ///
-    /// See [`string_set`](Self::string_set) for the rationale of using a set
-    /// over [`BoolArray`](Self::BoolArray).
+    /// See [`string_set`](Self::string_set) for why to prefer a set over
+    /// [`BoolArray`](Self::BoolArray).
     ///
     /// # Examples
     ///
@@ -380,17 +427,13 @@ impl Value {
         Value::BoolSet(Box::new(set))
     }
 
-    /// Returns a string representation suitable for the string operators
-    /// (CONTAINS, STARTS WITH, ENDS WITH).
+    /// Returns a string form for the string operators (CONTAINS, STARTS WITH,
+    /// ENDS WITH).
     ///
-    /// This is used internally for string operators (CONTAINS, STARTS WITH, ENDS WITH)
-    /// when applied to non-string values.
-    ///
-    /// Returns `Cow<'_, str>` to avoid allocations when the value is already a string.
-    ///
-    /// Note: `Value::None` returns an empty string `""` for string operations, not `"null"`.
-    /// This distinguishes between the absence of a value (None) and the literal string "null".
-    /// The Display trait still shows "null" for user-facing output.
+    /// Borrows via `Cow` when the value is already a string. `Value::None` yields
+    /// `""`, not `"null"`, to keep a missing value distinct from the literal
+    /// string "null" (`Display` still shows "null").
+    #[inline]
     pub(crate) fn to_string_repr(&self) -> Cow<'_, str> {
         match self {
             Value::String(s) => Cow::Borrowed(s.as_ref()),
@@ -399,7 +442,7 @@ impl Value {
             Value::Float(f) => Cow::Owned(f.to_string()),
             Value::Bool(b) => Cow::Owned(b.to_string()),
             Value::None => Cow::Borrowed(""),
-            // For arrays, sets, and map wrappers, delegate to Display trait
+            // Arrays, sets, and map wrappers delegate to Display.
             Value::StringArray(_)
             | Value::IntArray(_)
             | Value::UintArray(_)
@@ -414,12 +457,142 @@ impl Value {
             | Value::Values(_) => Cow::Owned(self.to_string()),
         }
     }
+
+    /// Returns the string to compare against a string field, or `None` when this
+    /// value has no scalar string form.
+    ///
+    /// [`Value::None`] is never equal to a string, not even `""`. Collections and
+    /// map wrappers are excluded too: their bracketed `Display` must not make a
+    /// string field equal to (or `CONTAINS`) an array. Centralizing the rule keeps
+    /// equality and the string operators consistent.
+    #[inline]
+    pub(crate) fn as_comparable_str(&self) -> Option<Cow<'_, str>> {
+        match self {
+            Value::None => None,
+            Value::StringArray(_)
+            | Value::IntArray(_)
+            | Value::UintArray(_)
+            | Value::FloatArray(_)
+            | Value::BoolArray(_)
+            | Value::StringSet(_)
+            | Value::IntSet(_)
+            | Value::UintSet(_)
+            | Value::BoolSet(_)
+            | Value::AtKey(_, _)
+            | Value::Keys(_)
+            | Value::Values(_) => None,
+            _ => Some(self.to_string_repr()),
+        }
+    }
 }
 
-//
-// Only implement T == Value (not Value == T) since operator code only uses
-// `field == query_value` direction. Users build queries with Value objects
-// and compare against primitive fields.
+/// Restricts [`DnfValue`] implementations to types defined in this crate.
+mod sealed {
+    /// Marker bound for types the library knows how to compare against [`Value`](super::Value).
+    pub trait Sealed {}
+}
+
+/// A field element that can be compared against a query [`Value`].
+///
+/// The trait is sealed and implemented for the primitive, string, and [`Value`]
+/// types the library supports. [`as_dnf_str`](Self::as_dnf_str) gives string
+/// collections a borrowed fast path: they can be tested without allocating a
+/// `Value::String` per operand. Numeric and boolean types use the default and
+/// keep their existing comparison behaviour.
+///
+/// # Examples
+///
+/// ```
+/// use dnf::{DnfValue, Value};
+///
+/// assert_eq!("rust".as_dnf_str(), Some("rust"));
+/// assert_eq!(42u64.as_dnf_str(), None);
+/// assert!(42u64 == Value::Uint(42));
+/// ```
+#[allow(private_bounds)]
+pub trait DnfValue: sealed::Sealed + PartialEq<Value> + PartialOrd<Value> {
+    /// Returns a borrowed string view, or [`None`] for non-string values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dnf::DnfValue;
+    ///
+    /// let owned = String::from("hello");
+    /// assert_eq!(owned.as_dnf_str(), Some("hello"));
+    /// assert_eq!(7i64.as_dnf_str(), None);
+    /// ```
+    #[inline]
+    fn as_dnf_str(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl sealed::Sealed for str {}
+impl DnfValue for str {
+    #[inline]
+    fn as_dnf_str(&self) -> Option<&str> {
+        Some(self)
+    }
+}
+
+impl sealed::Sealed for &str {}
+impl DnfValue for &str {
+    #[inline]
+    fn as_dnf_str(&self) -> Option<&str> {
+        Some(*self)
+    }
+}
+
+impl sealed::Sealed for String {}
+impl DnfValue for String {
+    #[inline]
+    fn as_dnf_str(&self) -> Option<&str> {
+        Some(self.as_str())
+    }
+}
+
+impl sealed::Sealed for Box<str> {}
+impl DnfValue for Box<str> {
+    #[inline]
+    fn as_dnf_str(&self) -> Option<&str> {
+        Some(self.as_ref())
+    }
+}
+
+impl sealed::Sealed for Cow<'_, str> {}
+impl DnfValue for Cow<'_, str> {
+    #[inline]
+    fn as_dnf_str(&self) -> Option<&str> {
+        Some(self.as_ref())
+    }
+}
+
+/// Generates [`DnfValue`] impls for types with no borrowed string form.
+macro_rules! impl_dnf_value_scalar {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl sealed::Sealed for $t {}
+            impl DnfValue for $t {}
+        )+
+    };
+}
+
+impl_dnf_value_scalar!(i64, u64, f64, f32, bool, i32, i16, i8, isize, u32, u16, u8, usize);
+
+impl sealed::Sealed for Value {}
+impl DnfValue for Value {
+    #[inline]
+    fn as_dnf_str(&self) -> Option<&str> {
+        match self {
+            Value::String(s) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+// Only `T == Value` (not `Value == T`): operator code only compares
+// `field == query_value`.
 
 // String types
 impl PartialEq<Value> for str {
@@ -427,9 +600,10 @@ impl PartialEq<Value> for str {
     fn eq(&self, other: &Value) -> bool {
         match other {
             Value::String(s) => self == s.as_ref(),
-            // `null` is not the empty string, even though it renders as `""`.
-            Value::None => false,
-            _ => self == other.to_string_repr().as_ref(),
+            // A `None` operand is never a string, even though it renders as `""`.
+            _ => other
+                .as_comparable_str()
+                .is_some_and(|s| self == s.as_ref()),
         }
     }
 }
@@ -453,7 +627,9 @@ impl PartialEq<Value> for Box<str> {
     fn eq(&self, other: &Value) -> bool {
         match other {
             Value::String(s) => self == s,
-            _ => self.as_ref() == other.to_string_repr().as_ref(),
+            _ => other
+                .as_comparable_str()
+                .is_some_and(|s| self.as_ref() == s.as_ref()),
         }
     }
 }
@@ -463,7 +639,9 @@ impl PartialEq<Value> for Cow<'_, str> {
     fn eq(&self, other: &Value) -> bool {
         match other {
             Value::String(s) => self.as_ref() == s.as_ref(),
-            _ => self.as_ref() == other.to_string_repr().as_ref(),
+            _ => other
+                .as_comparable_str()
+                .is_some_and(|s| self.as_ref() == s.as_ref()),
         }
     }
 }
@@ -475,7 +653,7 @@ impl PartialEq<Value> for i64 {
         match other {
             Value::Int(n) => self == n,
             Value::Uint(u) => *self >= 0 && *self as u64 == *u,
-            Value::Float(f) => (*self as f64 - f).abs() < f64::EPSILON,
+            Value::Float(f) => cmp_i64_f64(*self, *f) == Some(Ordering::Equal),
             Value::String(s) => self.to_string() == s.as_ref(),
             _ => false,
         }
@@ -488,7 +666,7 @@ impl PartialEq<Value> for u64 {
         match other {
             Value::Uint(u) => self == u,
             Value::Int(n) => *n >= 0 && *self == *n as u64,
-            Value::Float(f) => (*self as f64 - f).abs() < f64::EPSILON,
+            Value::Float(f) => cmp_u64_f64(*self, *f) == Some(Ordering::Equal),
             Value::String(s) => self.to_string() == s.as_ref(),
             _ => false,
         }
@@ -499,9 +677,9 @@ impl PartialEq<Value> for f64 {
     #[inline]
     fn eq(&self, other: &Value) -> bool {
         match other {
-            Value::Float(f) => (self - f).abs() < f64::EPSILON,
-            Value::Int(n) => (self - *n as f64).abs() < f64::EPSILON,
-            Value::Uint(u) => (self - *u as f64).abs() < f64::EPSILON,
+            Value::Float(f) => self == f,
+            Value::Int(n) => cmp_i64_f64(*n, *self) == Some(Ordering::Equal),
+            Value::Uint(u) => cmp_u64_f64(*u, *self) == Some(Ordering::Equal),
             Value::String(s) => self.to_string() == s.as_ref(),
             _ => false,
         }
@@ -519,7 +697,7 @@ impl PartialEq<Value> for bool {
     }
 }
 
-// Unified macro for numeric PartialEq<Value> implementations
+// Macro for numeric PartialEq<Value> impls
 macro_rules! impl_partial_eq_numeric {
     ($($t:ty),+ => $cast:ty) => {
         $(
@@ -536,33 +714,40 @@ macro_rules! impl_partial_eq_numeric {
 impl_partial_eq_numeric!(i32, i16, i8, isize => i64);
 impl_partial_eq_numeric!(u32, u16, u8, usize => u64);
 
-// f32 -> f64 comparison
+/// Compares an [`f32`] field against a query value in [`f32`] precision.
+///
+/// The operand is narrowed to [`f32`] rather than widening `self` to [`f64`].
+/// Widening both would expose the ~1.5e-9 gap between `0.1_f32 as f64` and
+/// `0.1_f64`, so `0.1_f32` would not match `== 0.1` parsed from a string.
+/// Narrowing compares both sides in the field's stored precision, via IEEE `==`.
 impl PartialEq<Value> for f32 {
     #[inline]
     fn eq(&self, other: &Value) -> bool {
-        (*self as f64).eq(other)
+        match other {
+            Value::Float(f) => *self == *f as f32,
+            Value::Int(n) => *self == *n as f32,
+            Value::Uint(u) => *self == *u as f32,
+            Value::String(s) => self.to_string() == s.as_ref(),
+            _ => false,
+        }
     }
 }
 
-// Implement PartialEq for custom equality logic
-// Cross-type numeric comparisons handle precision carefully to avoid float conversion issues
+// Cross-type numeric comparisons avoid float-conversion precision loss.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Uint(a), Value::Uint(b)) => a == b,
-            (Value::Float(a), Value::Float(b)) => (a - b).abs() < f64::EPSILON,
+            (Value::Float(a), Value::Float(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::None, Value::None) => true,
             (Value::StringArray(a), Value::StringArray(b)) => a == b,
             (Value::IntArray(a), Value::IntArray(b)) => a == b,
             (Value::UintArray(a), Value::UintArray(b)) => a == b,
             (Value::FloatArray(a), Value::FloatArray(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .zip(b.iter())
-                        .all(|(x, y)| (x - y).abs() < f64::EPSILON)
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
             }
             (Value::BoolArray(a), Value::BoolArray(b)) => a == b,
             (Value::StringSet(a), Value::StringSet(b)) => a == b,
@@ -573,13 +758,12 @@ impl PartialEq for Value {
             (Value::AtKey(k1, v1), Value::AtKey(k2, v2)) => k1 == k2 && v1 == v2,
             (Value::Keys(v1), Value::Keys(v2)) => v1 == v2,
             (Value::Values(v1), Value::Values(v2)) => v1 == v2,
-            // Cross-type numeric comparisons - handle carefully to avoid precision loss
+            // Cross-type numerics: avoid precision loss.
             (Value::Int(a), Value::Uint(b)) => {
-                // If int is negative, they can't be equal
+                // Negative int can't equal a uint.
                 if *a < 0 {
                     false
                 } else {
-                    // Compare as u64 if possible
                     *a as u64 == *b
                 }
             }
@@ -590,26 +774,26 @@ impl PartialEq for Value {
                     *a == *b as u64
                 }
             }
-            // Int/Uint ↔ Float comparisons
-            // WARNING: Precision loss for integers outside [-2^53, 2^53] range.
-            // See MAX_SAFE_INTEGER_FOR_FLOAT for details.
-            (Value::Int(a), Value::Float(b)) => (*a as f64 - b).abs() < f64::EPSILON,
-            (Value::Float(a), Value::Int(b)) => (a - *b as f64).abs() < f64::EPSILON,
-            (Value::Uint(a), Value::Float(b)) => (*a as f64 - b).abs() < f64::EPSILON,
-            (Value::Float(a), Value::Uint(b)) => (a - *b as f64).abs() < f64::EPSILON,
-            // `null` never equals a string, including the empty string
-            (Value::String(_), Value::None) | (Value::None, Value::String(_)) => false,
-            // String to non-string comparisons - convert both to string
-            (Value::String(a), other) => a.as_ref() == other.to_string_repr(),
-            (other, Value::String(b)) => other.to_string_repr() == b.as_ref(),
+            // Int/Uint ↔ Float comparisons, exact (no precision loss above 2^53).
+            (Value::Int(a), Value::Float(b)) => cmp_i64_f64(*a, *b) == Some(Ordering::Equal),
+            (Value::Float(a), Value::Int(b)) => cmp_i64_f64(*b, *a) == Some(Ordering::Equal),
+            (Value::Uint(a), Value::Float(b)) => cmp_u64_f64(*a, *b) == Some(Ordering::Equal),
+            (Value::Float(a), Value::Uint(b)) => cmp_u64_f64(*b, *a) == Some(Ordering::Equal),
+            // String vs non-string: compare as strings, but `None` is never a
+            // string (see `as_comparable_str`).
+            (Value::String(a), other) => other
+                .as_comparable_str()
+                .is_some_and(|s| a.as_ref() == s.as_ref()),
+            (other, Value::String(b)) => other
+                .as_comparable_str()
+                .is_some_and(|s| s.as_ref() == b.as_ref()),
             _ => false,
         }
     }
 }
 
-//
-// Only implement T <=> Value (not Value <=> T) since operator code only uses
-// `field > query_value` direction.
+// Only `T <=> Value` (not `Value <=> T`): operator code only compares
+// `field > query_value`.
 
 impl PartialOrd<Value> for i64 {
     #[inline]
@@ -623,14 +807,7 @@ impl PartialOrd<Value> for i64 {
                     (*self as u64).partial_cmp(u)
                 }
             }
-            Value::Float(f) => {
-                let self_f = *self as f64;
-                if (self_f - f).abs() < f64::EPSILON {
-                    Some(Ordering::Equal)
-                } else {
-                    self_f.partial_cmp(f)
-                }
-            }
+            Value::Float(f) => cmp_i64_f64(*self, *f),
             _ => None,
         }
     }
@@ -648,14 +825,7 @@ impl PartialOrd<Value> for u64 {
                     self.partial_cmp(&(*n as u64))
                 }
             }
-            Value::Float(f) => {
-                let self_f = *self as f64;
-                if (self_f - f).abs() < f64::EPSILON {
-                    Some(Ordering::Equal)
-                } else {
-                    self_f.partial_cmp(f)
-                }
-            }
+            Value::Float(f) => cmp_u64_f64(*self, *f),
             _ => None,
         }
     }
@@ -665,70 +835,41 @@ impl PartialOrd<Value> for f64 {
     #[inline]
     fn partial_cmp(&self, value: &Value) -> Option<Ordering> {
         match value {
-            Value::Float(f) => {
-                if (self - f).abs() < f64::EPSILON {
-                    Some(Ordering::Equal)
-                } else {
-                    self.partial_cmp(f)
-                }
-            }
-            Value::Int(n) => {
-                let other_f = *n as f64;
-                if (self - other_f).abs() < f64::EPSILON {
-                    Some(Ordering::Equal)
-                } else {
-                    self.partial_cmp(&other_f)
-                }
-            }
-            Value::Uint(u) => {
-                let other_f = *u as f64;
-                if (self - other_f).abs() < f64::EPSILON {
-                    Some(Ordering::Equal)
-                } else {
-                    self.partial_cmp(&other_f)
-                }
-            }
+            Value::Float(f) => self.partial_cmp(f),
+            // Reverse because the helper orders the integer relative to `self`.
+            Value::Int(n) => cmp_i64_f64(*n, *self).map(Ordering::reverse),
+            Value::Uint(u) => cmp_u64_f64(*u, *self).map(Ordering::reverse),
             _ => None,
         }
     }
 }
 
-// Implement PartialOrd for ordering comparisons
-// Cross-type numeric comparisons handle precision carefully to avoid float conversion issues
+// Cross-type numeric comparisons avoid float-conversion precision loss.
 impl PartialOrd for Value {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
             (Value::String(a), Value::String(b)) => a.partial_cmp(b),
             (Value::Int(a), Value::Int(b)) => a.partial_cmp(b),
             (Value::Uint(a), Value::Uint(b)) => a.partial_cmp(b),
-            (Value::Float(a), Value::Float(b)) => {
-                // Handle float comparison with epsilon for equality
-                let diff = a - b;
-                if diff.abs() < f64::EPSILON {
-                    Some(Ordering::Equal)
-                } else {
-                    a.partial_cmp(b)
-                }
-            }
+            (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
             (Value::Bool(a), Value::Bool(b)) => a.partial_cmp(b),
             (Value::None, Value::None) => Some(Ordering::Equal),
-            // Array comparisons - lexicographic ordering
+            // Arrays: lexicographic.
             (Value::StringArray(a), Value::StringArray(b)) => a.partial_cmp(b),
             (Value::IntArray(a), Value::IntArray(b)) => a.partial_cmp(b),
             (Value::UintArray(a), Value::UintArray(b)) => a.partial_cmp(b),
             (Value::FloatArray(a), Value::FloatArray(b)) => {
-                // Lexicographic comparison with epsilon for floats
+                // Lexicographic comparison; elements use plain IEEE ordering.
                 for (x, y) in a.iter().zip(b.iter()) {
-                    let diff = x - y;
-                    if diff.abs() >= f64::EPSILON {
-                        return x.partial_cmp(y);
+                    match x.partial_cmp(y) {
+                        Some(Ordering::Equal) => continue,
+                        non_equal => return non_equal,
                     }
                 }
                 a.len().partial_cmp(&b.len())
             }
             (Value::BoolArray(a), Value::BoolArray(b)) => a.partial_cmp(b),
-            // Set comparisons - sets are unordered, so ordering doesn't make sense
-            // Only return Equal if sets are equal, otherwise None
+            // Sets are unordered: only `Equal` when equal, else `None`.
             (Value::StringSet(a), Value::StringSet(b)) => {
                 if a == b {
                     Some(Ordering::Equal)
@@ -757,7 +898,7 @@ impl PartialOrd for Value {
                     None
                 }
             }
-            // Map target wrappers - only equal if same type and contents match
+            // Map wrappers: compare key, then value.
             (Value::AtKey(k1, v1), Value::AtKey(k2, v2)) => {
                 if k1 == k2 {
                     v1.partial_cmp(v2)
@@ -767,42 +908,38 @@ impl PartialOrd for Value {
             }
             (Value::Keys(v1), Value::Keys(v2)) => v1.partial_cmp(v2),
             (Value::Values(v1), Value::Values(v2)) => v1.partial_cmp(v2),
-            // Cross-type numeric comparisons - handle carefully to avoid precision loss
+            // Cross-type numerics: avoid precision loss.
             (Value::Int(a), Value::Uint(b)) => {
-                // Negative int is always less than any uint
+                // Negative int < any uint.
                 if *a < 0 {
                     Some(Ordering::Less)
                 } else {
-                    // Compare as u64 if possible
                     (*a as u64).partial_cmp(b)
                 }
             }
             (Value::Uint(a), Value::Int(b)) => {
-                // Any uint is greater than negative int
+                // Any uint > negative int.
                 if *b < 0 {
                     Some(Ordering::Greater)
                 } else {
                     a.partial_cmp(&(*b as u64))
                 }
             }
-            // Int/Uint ↔ Float comparisons
-            // WARNING: Precision loss for integers outside [-2^53, 2^53] range.
-            // Large integers may compare incorrectly with floats.
-            // See MAX_SAFE_INTEGER_FOR_FLOAT for details.
-            (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
-            (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
-            (Value::Uint(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
-            (Value::Float(a), Value::Uint(b)) => a.partial_cmp(&(*b as f64)),
-            // String to non-string comparisons - use string comparison
-            (Value::String(a), other) => {
-                let other_str = other.to_string_repr();
-                a.as_ref().partial_cmp(other_str.as_ref())
-            }
-            (other, Value::String(b)) => {
-                let other_str = other.to_string_repr();
-                other_str.as_ref().partial_cmp(b.as_ref())
-            }
-            // Different types that can't be compared
+            // Int/Uint ↔ Float comparisons, exact (no precision loss above 2^53).
+            // `cmp_*` orders the integer relative to the float; reverse when the
+            // float is on the left.
+            (Value::Int(a), Value::Float(b)) => cmp_i64_f64(*a, *b),
+            (Value::Float(a), Value::Int(b)) => cmp_i64_f64(*b, *a).map(Ordering::reverse),
+            (Value::Uint(a), Value::Float(b)) => cmp_u64_f64(*a, *b),
+            (Value::Float(a), Value::Uint(b)) => cmp_u64_f64(*b, *a).map(Ordering::reverse),
+            // String vs non-string: scalar values only; collections and `None`
+            // have no scalar string form (see `as_comparable_str`).
+            (Value::String(a), other) => other
+                .as_comparable_str()
+                .and_then(|s| a.as_ref().partial_cmp(s.as_ref())),
+            (other, Value::String(b)) => other
+                .as_comparable_str()
+                .and_then(|s| s.as_ref().partial_cmp(b.as_ref())),
             _ => None,
         }
     }
@@ -826,7 +963,17 @@ fn escape_string(s: &str) -> String {
     result
 }
 
-// Helper macro for Display implementation of collection types
+/// Formats a float, keeping a `.0` suffix on whole finite values so the query
+/// parser round-trips them back to [`Value::Float`] instead of [`Value::Int`].
+fn fmt_float(f: &mut fmt::Formatter<'_>, value: f64) -> fmt::Result {
+    if value.is_finite() && value.fract() == 0.0 {
+        write!(f, "{value}.0")
+    } else {
+        write!(f, "{value}")
+    }
+}
+
+// Display helper for collection types.
 macro_rules! fmt_collection {
     // Quoted variant (for strings)
     ($f:expr, $iter:expr, quoted) => {{
@@ -839,7 +986,7 @@ macro_rules! fmt_collection {
         }
         write!($f, "]")
     }};
-    // Unquoted variant (for numbers, bools)
+    // Unquoted variant (for integers, bools)
     ($f:expr, $iter:expr) => {{
         write!($f, "[")?;
         for (i, val) in $iter.enumerate() {
@@ -847,6 +994,17 @@ macro_rules! fmt_collection {
                 write!($f, ", ")?;
             }
             write!($f, "{}", val)?;
+        }
+        write!($f, "]")
+    }};
+    // Float variant (keeps `.0` on whole values for round-tripping)
+    ($f:expr, $iter:expr, floats) => {{
+        write!($f, "[")?;
+        for (i, val) in $iter.enumerate() {
+            if i > 0 {
+                write!($f, ", ")?;
+            }
+            fmt_float($f, *val)?;
         }
         write!($f, "]")
     }};
@@ -858,20 +1016,36 @@ impl fmt::Display for Value {
             Value::String(s) => write!(f, "\"{}\"", escape_string(s)),
             Value::Int(i) => write!(f, "{}", i),
             Value::Uint(u) => write!(f, "{}", u),
-            Value::Float(fl) => write!(f, "{}", fl),
+            Value::Float(fl) => fmt_float(f, *fl),
             Value::Bool(b) => write!(f, "{}", b),
             Value::None => write!(f, "null"),
             // Arrays
             Value::StringArray(arr) => fmt_collection!(f, arr.iter(), quoted),
             Value::IntArray(arr) => fmt_collection!(f, arr.iter()),
             Value::UintArray(arr) => fmt_collection!(f, arr.iter()),
-            Value::FloatArray(arr) => fmt_collection!(f, arr.iter()),
+            Value::FloatArray(arr) => fmt_collection!(f, arr.iter(), floats),
             Value::BoolArray(arr) => fmt_collection!(f, arr.iter()),
-            // Sets
-            Value::StringSet(set) => fmt_collection!(f, set.iter(), quoted),
-            Value::IntSet(set) => fmt_collection!(f, set.iter()),
-            Value::UintSet(set) => fmt_collection!(f, set.iter()),
-            Value::BoolSet(set) => fmt_collection!(f, set.iter()),
+            // Sets (sorted so Display output is deterministic)
+            Value::StringSet(set) => {
+                let mut items: Vec<&str> = set.iter().map(Box::as_ref).collect();
+                items.sort();
+                fmt_collection!(f, items.iter(), quoted)
+            }
+            Value::IntSet(set) => {
+                let mut items: Vec<i64> = set.iter().copied().collect();
+                items.sort();
+                fmt_collection!(f, items.iter())
+            }
+            Value::UintSet(set) => {
+                let mut items: Vec<u64> = set.iter().copied().collect();
+                items.sort();
+                fmt_collection!(f, items.iter())
+            }
+            Value::BoolSet(set) => {
+                let mut items: Vec<bool> = set.iter().copied().collect();
+                items.sort();
+                fmt_collection!(f, items.iter())
+            }
             // Map target wrappers
             Value::AtKey(key, value) => write!(f, "@[\"{}\"]:{}", escape_string(key), value),
             Value::Keys(value) => write!(f, "@keys:{}", value),
@@ -880,9 +1054,7 @@ impl fmt::Display for Value {
     }
 }
 
-//
-// Conversion implementations for convenient value creation.
-// Uses macros to reduce boilerplate for numeric types.
+// Conversions for value creation; macros reduce numeric boilerplate.
 
 /// Macro for `From<T>` -> Value
 macro_rules! impl_from_owned {
@@ -941,8 +1113,7 @@ impl_from_owned!(i32, i16, i8, isize => i64, Int);
 impl_from_owned!(u32, u16, u8, usize => u64, Uint);
 impl_from_owned!(f32 => f64, Float);
 
-//
-// These macros reduce boilerplate for converting collections to Value.
+// Macros for converting collections to Value.
 
 /// Macro for `Vec<T>` -> Value
 macro_rules! impl_from_vec {
@@ -1019,7 +1190,7 @@ macro_rules! impl_from_slice {
     };
 }
 
-// String is special - needs Box<str> conversion
+// String needs Box<str> conversion.
 
 impl From<Vec<String>> for Value {
     fn from(v: Vec<String>) -> Self {
@@ -1049,20 +1220,35 @@ impl_from_vec!(i32, i16, i8, isize => i64, IntArray);
 impl_from_vec!(u32, u16, u8, usize => u64, UintArray);
 impl_from_vec!(f32 => f64, FloatArray);
 
-//
-// These implementations allow converting from borrowed Vec<T> and slices
-// without cloning the original collection. They iterate and create Box-wrapped
-// values directly, avoiding the intermediate clone.
-//
-// Used by the derive macro for efficient field evaluation:
-// - `Value::from(&self.tags)` instead of `Value::from(self.tags.clone())`
-// - Eliminates one allocation (the clone)
+// Borrowed Vec<T> and slices convert without cloning: iterate and build
+// Box-wrapped values directly. Used by the derive macro to evaluate fields
+// without the extra clone allocation (`Value::from(&self.tags)`).
 
-// String is special - needs Box<str> conversion
+// String needs Box<str> conversion.
 impl From<&Vec<String>> for Value {
     fn from(v: &Vec<String>) -> Self {
         let box_strs: Vec<Box<str>> = v.iter().map(|s| Box::from(s.as_str())).collect();
         Value::StringArray(box_strs.into_boxed_slice())
+    }
+}
+
+impl From<&Vec<&str>> for Value {
+    fn from(v: &Vec<&str>) -> Self {
+        let box_strs: Vec<Box<str>> = v.iter().map(|s| Box::from(*s)).collect();
+        Value::StringArray(box_strs.into_boxed_slice())
+    }
+}
+
+impl From<&Vec<Cow<'_, str>>> for Value {
+    fn from(v: &Vec<Cow<'_, str>>) -> Self {
+        let box_strs: Vec<Box<str>> = v.iter().map(|s| Box::from(s.as_ref())).collect();
+        Value::StringArray(box_strs.into_boxed_slice())
+    }
+}
+
+impl From<&Vec<Box<str>>> for Value {
+    fn from(v: &Vec<Box<str>>) -> Self {
+        Value::StringArray(v.clone().into_boxed_slice())
     }
 }
 
@@ -1074,7 +1260,7 @@ impl_from_vec_ref!(i32, i16, i8, isize => i64, IntArray);
 impl_from_vec_ref!(u32, u16, u8, usize => u64, UintArray);
 impl_from_vec_ref!(f32 => f64, FloatArray);
 
-// String slices - special handling for Box<str>
+// String slices need Box<str> conversion.
 impl From<&[String]> for Value {
     fn from(s: &[String]) -> Self {
         let box_strs: Vec<Box<str>> = s.iter().map(|s| Box::from(s.as_str())).collect();
@@ -1097,10 +1283,7 @@ impl_from_slice!(i32, i16, i8, isize => i64, IntArray);
 impl_from_slice!(u32, u16, u8, usize => u64, UintArray);
 impl_from_slice!(f32 => f64, FloatArray);
 
-//
-// HashSet<T> is converted to arrays by iterating over the set.
-// Note: Order is not preserved (HashSet is unordered).
-// Used for efficient set-based queries without cloning the original HashSet.
+// HashSet<T> converts by iterating; order is not preserved.
 
 /// Macro for `HashSet<T>` and `&HashSet<T>` -> Value
 macro_rules! impl_from_hashset {
@@ -1141,7 +1324,7 @@ macro_rules! impl_from_hashset {
     };
 }
 
-// String is special - needs Box conversion
+// String needs Box conversion.
 impl From<&HashSet<String>> for Value {
     fn from(set: &HashSet<String>) -> Self {
         let box_strs: HashSet<Box<str>> = set.iter().map(|s| Box::from(s.as_str())).collect();
@@ -1153,6 +1336,26 @@ impl From<HashSet<String>> for Value {
     fn from(set: HashSet<String>) -> Self {
         let box_strs: HashSet<Box<str>> = set.into_iter().map(|s| s.into_boxed_str()).collect();
         Value::StringSet(Box::new(box_strs))
+    }
+}
+
+impl From<&HashSet<&str>> for Value {
+    fn from(set: &HashSet<&str>) -> Self {
+        let box_strs: HashSet<Box<str>> = set.iter().map(|s| Box::from(*s)).collect();
+        Value::StringSet(Box::new(box_strs))
+    }
+}
+
+impl From<&HashSet<Cow<'_, str>>> for Value {
+    fn from(set: &HashSet<Cow<'_, str>>) -> Self {
+        let box_strs: HashSet<Box<str>> = set.iter().map(|s| Box::from(s.as_ref())).collect();
+        Value::StringSet(Box::new(box_strs))
+    }
+}
+
+impl From<&HashSet<Box<str>>> for Value {
+    fn from(set: &HashSet<Box<str>>) -> Self {
+        Value::StringSet(Box::new(set.clone()))
     }
 }
 
@@ -1195,14 +1398,14 @@ impl_from_ref!(i32, i16, i8, isize => i64, Int);
 impl_from_ref!(u32, u16, u8, usize => u64, Uint);
 impl_from_ref!(f32 => f64, Float);
 
-// String (reference implementation)
+// String reference.
 impl From<&String> for Value {
     fn from(val: &String) -> Self {
         Value::String(Box::from(val.as_str()))
     }
 }
 
-// Cow<str> (reference implementation)
+// Cow<str> reference.
 impl From<&Cow<'_, str>> for Value {
     fn from(val: &Cow<'_, str>) -> Self {
         Value::String(Box::from(val.as_ref()))
@@ -1215,15 +1418,12 @@ impl From<&Box<str>> for Value {
     }
 }
 
-// Note: Option<T> is handled directly in the derive macro to avoid
-// recursive trait bound issues. Use `match` on the Option and call
-// Value::from on the inner value when Some, Value::None when None.
+// Option<T> is handled in the derive macro (match the Option, `Value::from`
+// the inner value or `Value::None`) to avoid recursive trait-bound issues.
 
-//
-// Custom serialize/deserialize functions for Box-wrapped types.
-// Uses macros to reduce boilerplate.
+// Serde helpers for Box-wrapped types; macros reduce boilerplate.
 
-// Serde helpers for Box<str> (single string, not array)
+// Box<str>: a single string, not an array.
 #[cfg(feature = "serde")]
 #[allow(clippy::borrowed_box)]
 fn serialize_box_str<S>(boxed: &Box<str>, serializer: S) -> Result<S::Ok, S::Error>
@@ -1243,54 +1443,7 @@ where
     Ok(s.into_boxed_str())
 }
 
-// Serde helpers for Box<[Box<str>]> (string array - special handling)
-#[cfg(feature = "serde")]
-#[allow(clippy::borrowed_box)]
-fn serialize_box_str_slice<S>(boxed: &Box<[Box<str>]>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    use serde::Serialize;
-    let strings: Vec<&str> = boxed.iter().map(|s| s.as_ref()).collect();
-    strings.serialize(serializer)
-}
-
-#[cfg(feature = "serde")]
-fn deserialize_box_str_slice<'de, D>(deserializer: D) -> Result<Box<[Box<str>]>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::Deserialize;
-    let strings = Vec::<String>::deserialize(deserializer)?;
-    let box_strs: Vec<Box<str>> = strings.into_iter().map(|s| s.into_boxed_str()).collect();
-    Ok(box_strs.into_boxed_slice())
-}
-
-// Serde helpers for Box<HashSet<Box<str>>> (string set - special handling)
-#[cfg(feature = "serde")]
-#[allow(clippy::borrowed_box)]
-fn serialize_string_set<S>(set: &Box<HashSet<Box<str>>>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    use serde::Serialize;
-    let strings: Vec<&str> = set.iter().map(|s| s.as_ref()).collect();
-    strings.serialize(serializer)
-}
-
-#[cfg(feature = "serde")]
-#[allow(clippy::box_collection)]
-fn deserialize_string_set<'de, D>(deserializer: D) -> Result<Box<HashSet<Box<str>>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::Deserialize;
-    let strings = Vec::<String>::deserialize(deserializer)?;
-    let box_strs: HashSet<Box<str>> = strings.into_iter().map(|s| s.into_boxed_str()).collect();
-    Ok(Box::new(box_strs))
-}
-
-/// Macro for generating serde helpers for `Box<[T]>` array types
+/// Generates serde helpers for `Box<[T]>` array types.
 #[cfg(feature = "serde")]
 macro_rules! impl_serde_box_slice {
     ($ty:ty, $ser_name:ident, $de_name:ident) => {
@@ -1313,7 +1466,7 @@ macro_rules! impl_serde_box_slice {
     };
 }
 
-/// Macro for generating serde helpers for `Box<HashSet<T>>` set types
+/// Generates serde helpers for `Box<HashSet<T>>` set types.
 #[cfg(feature = "serde")]
 macro_rules! impl_serde_box_hashset {
     ($ty:ty, $ser_name:ident, $de_name:ident) => {
@@ -1338,6 +1491,8 @@ macro_rules! impl_serde_box_hashset {
 
 // Generate serde helpers for array types
 #[cfg(feature = "serde")]
+impl_serde_box_slice!(Box<str>, serialize_box_str_slice, deserialize_box_str_slice);
+#[cfg(feature = "serde")]
 impl_serde_box_slice!(i64, serialize_box_i64_slice, deserialize_box_i64_slice);
 #[cfg(feature = "serde")]
 impl_serde_box_slice!(u64, serialize_box_u64_slice, deserialize_box_u64_slice);
@@ -1347,6 +1502,8 @@ impl_serde_box_slice!(f64, serialize_box_f64_slice, deserialize_box_f64_slice);
 impl_serde_box_slice!(bool, serialize_box_bool_slice, deserialize_box_bool_slice);
 
 // Generate serde helpers for set types
+#[cfg(feature = "serde")]
+impl_serde_box_hashset!(Box<str>, serialize_string_set, deserialize_string_set);
 #[cfg(feature = "serde")]
 impl_serde_box_hashset!(i64, serialize_int_set, deserialize_int_set);
 #[cfg(feature = "serde")]
@@ -1388,6 +1545,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_dnf_value_as_dnf_str() {
+        // (actual, expected, description) — each row uses a different type, so
+        // the view is computed at the call site.
+        let owned = String::from("owned");
+        let boxed: Box<str> = "boxed".into();
+        let borrowed: Cow<'_, str> = Cow::Borrowed("borrowed");
+        let value_str = Value::from("value");
+        let value_int = Value::Int(1);
+
+        let cases: Vec<(Option<&str>, Option<&str>, &str)> = vec![
+            ("literal".as_dnf_str(), Some("literal"), "&str"),
+            (owned.as_dnf_str(), Some("owned"), "String"),
+            (boxed.as_dnf_str(), Some("boxed"), "Box<str>"),
+            (borrowed.as_dnf_str(), Some("borrowed"), "Cow<str>"),
+            (42i64.as_dnf_str(), None, "i64"),
+            (42u32.as_dnf_str(), None, "u32"),
+            (4.2f64.as_dnf_str(), None, "f64"),
+            (true.as_dnf_str(), None, "bool"),
+            (value_str.as_dnf_str(), Some("value"), "Value::String"),
+            (value_int.as_dnf_str(), None, "Value::Int"),
+        ];
+
+        for (actual, expected, desc) in cases {
+            assert_eq!(actual, expected, "Failed: {desc}");
+        }
+    }
+
+    #[test]
     fn test_escape_string() {
         let cases = vec![
             // (input, expected, description)
@@ -1410,6 +1595,40 @@ mod tests {
         ];
         for (input, expected, desc) in cases {
             assert_eq!(escape_string(input), expected, "Failed: {}", desc);
+        }
+    }
+
+    #[test]
+    fn test_value_set_display_sorted() {
+        // Set Display output must be sorted & deterministic.
+        let cases: Vec<(Value, &str, &str)> = vec![
+            (
+                Value::StringSet(Box::new(
+                    ["delta".into(), "alpha".into(), "charlie".into()]
+                        .into_iter()
+                        .collect(),
+                )),
+                r#"["alpha", "charlie", "delta"]"#,
+                "string set",
+            ),
+            (
+                Value::IntSet(Box::new([3i64, -1, 10, 2].into_iter().collect())),
+                "[-1, 2, 3, 10]",
+                "int set",
+            ),
+            (
+                Value::UintSet(Box::new([5u64, 0, 42, 1].into_iter().collect())),
+                "[0, 1, 5, 42]",
+                "uint set",
+            ),
+            (
+                Value::BoolSet(Box::new([true, false].into_iter().collect())),
+                "[false, true]",
+                "bool set",
+            ),
+        ];
+        for (value, expected, desc) in cases {
+            assert_eq!(value.to_string(), expected, "Failed: {}", desc);
         }
     }
 
@@ -1560,6 +1779,147 @@ mod tests {
 
         for (left, right, expected, desc) in test_cases {
             assert_eq!(left == right, expected, "Failed: {}", desc);
+        }
+    }
+
+    #[test]
+    fn test_int_float_equality_is_exact_above_2_pow_53() {
+        // Regression for E7: integer <-> float equality must not round through
+        // `as f64`, which collapses distinct large integers onto one float.
+        const P53: i64 = 1 << 53; // 9_007_199_254_740_992, exactly representable
+        let two_pow_53 = P53 as f64;
+
+        // (left, right, expected, description)
+        let cases: Vec<(Value, Value, bool, &str)> = vec![
+            (
+                Value::Int(P53),
+                Value::Float(two_pow_53),
+                true,
+                "2^53 == 2^53.0",
+            ),
+            (
+                Value::Int(P53 + 1),
+                Value::Float(two_pow_53),
+                false,
+                "2^53 + 1 != 2^53.0 (was true via rounding)",
+            ),
+            (
+                Value::Float(two_pow_53),
+                Value::Int(P53 + 1),
+                false,
+                "2^53.0 != 2^53 + 1 (symmetric)",
+            ),
+            (
+                Value::Uint(P53 as u64 + 1),
+                Value::Float(two_pow_53),
+                false,
+                "uint 2^53 + 1 != 2^53.0",
+            ),
+            // Exactly representable integers still compare equal.
+            (
+                Value::Int(1 << 60),
+                Value::Float((1i64 << 60) as f64),
+                true,
+                "2^60 == 2^60.0",
+            ),
+            // A float with a fractional part never equals an integer.
+            (Value::Int(42), Value::Float(42.5), false, "42 != 42.5"),
+            (
+                Value::Uint(42),
+                Value::Float(42.5),
+                false,
+                "uint 42 != 42.5",
+            ),
+            // Out-of-range floats never equal an in-range integer.
+            (Value::Int(0), Value::Float(1e300), false, "0 != 1e300"),
+            (Value::Uint(0), Value::Float(-1.0), false, "uint 0 != -1.0"),
+        ];
+
+        for (left, right, expected, desc) in cases {
+            assert_eq!(left == right, expected, "Failed: {desc}");
+            // `PartialEq<Value>` scalar impls must agree with `Value == Value`.
+            if let (Value::Int(n), Value::Float(f)) = (&left, &right) {
+                assert_eq!(*n == right, expected, "Failed (i64 impl): {desc}");
+                assert_eq!(*f == left, expected, "Failed (f64 impl): {desc}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_float_equality_uses_plain_ieee_not_epsilon() {
+        // Regression for E4: equality must be plain IEEE `==`, not an absolute
+        // `f64::EPSILON` tolerance (which is a no-op above ~2.0 yet wrongly
+        // fuses tiny distinct values, breaking transitivity).
+        let cases: Vec<(Value, Value, bool, &str)> = vec![
+            // Distinct values one ULP apart are NOT equal (epsilon would agree
+            // here only because both are < 2.0, but the point is exactness).
+            (
+                Value::Float(1.0),
+                Value::Float(1.0 + f64::EPSILON),
+                false,
+                "1.0 != 1.0 + EPSILON",
+            ),
+            // Below ~2.0 the old absolute epsilon fused distinct tiny values.
+            (
+                Value::Float(1e-17),
+                Value::Float(2e-17),
+                false,
+                "1e-17 != 2e-17",
+            ),
+            // Above 2.0 the old epsilon was a no-op; exact equality still holds.
+            (Value::Float(1e9), Value::Float(1e9), true, "1e9 == 1e9"),
+            (Value::Float(2.71), Value::Float(2.71), true, "2.71 == 2.71"),
+            // Signed zero and NaN follow IEEE rules.
+            (Value::Float(0.0), Value::Float(-0.0), true, "0.0 == -0.0"),
+            (
+                Value::Float(f64::NAN),
+                Value::Float(f64::NAN),
+                false,
+                "NaN != NaN",
+            ),
+        ];
+
+        for (left, right, expected, desc) in cases {
+            assert_eq!(left == right, expected, "Failed: {desc}");
+        }
+    }
+
+    #[test]
+    fn test_numeric_eq_and_cmp_are_consistent() {
+        // Regression for E4: `a == b` must hold exactly when `a.partial_cmp(b)`
+        // is `Some(Equal)`. The old epsilon-snapping could report `Equal` from
+        // `eq` while `partial_cmp` returned `Less`, and vice versa.
+        const P53: i64 = 1 << 53;
+        let cases: Vec<(Value, Value, &str)> = vec![
+            (
+                Value::Float(1.0),
+                Value::Float(1.0 + f64::EPSILON),
+                "1.0 vs 1.0+EPSILON",
+            ),
+            (
+                Value::Int(P53 + 1),
+                Value::Float(P53 as f64),
+                "2^53+1 vs 2^53.0",
+            ),
+            (
+                Value::Float(P53 as f64),
+                Value::Int(P53 + 1),
+                "2^53.0 vs 2^53+1",
+            ),
+            (
+                Value::Uint(P53 as u64 + 1),
+                Value::Float(P53 as f64),
+                "uint 2^53+1 vs 2^53.0",
+            ),
+            (Value::Int(42), Value::Float(42.0), "42 vs 42.0"),
+            (Value::Float(42.5), Value::Int(42), "42.5 vs 42"),
+            (Value::Uint(7), Value::Float(7.0), "uint 7 vs 7.0"),
+        ];
+
+        for (left, right, desc) in cases {
+            let eq = left == right;
+            let cmp_equal = left.partial_cmp(&right) == Some(Ordering::Equal);
+            assert_eq!(eq, cmp_equal, "eq/cmp disagree for {desc}");
         }
     }
 
@@ -1918,8 +2278,26 @@ mod tests {
             (Value::from(vec![1i64, 2, 3]), "[1, 2, 3]"),
             (Value::from(vec![1u64, 2, 3]), "[1, 2, 3]"),
             (Value::from(vec![1.5, 2.5]), "[1.5, 2.5]"),
+            (Value::from(vec![100.0, 2.5]), "[100.0, 2.5]"),
             (Value::from(vec![true, false]), "[true, false]"),
             (Value::IntArray(Vec::<i64>::new().into_boxed_slice()), "[]"),
+        ];
+
+        for (value, expected) in test_cases {
+            assert_eq!(value.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn test_float_display_keeps_decimal_point() {
+        // Whole finite floats keep a `.0` so they parse back as `Float`
+        // rather than `Int`; non-finite values keep their usual spelling.
+        let test_cases = vec![
+            (Value::Float(100.0), "100.0"),
+            (Value::Float(-0.0), "-0.0"),
+            (Value::Float(2.5), "2.5"),
+            (Value::Float(f64::INFINITY), "inf"),
+            (Value::Float(f64::NAN), "NaN"),
         ];
 
         for (value, expected) in test_cases {
@@ -1964,6 +2342,124 @@ mod tests {
         // None
         assert_eq!(Value::None, Value::None);
         assert_ne!(Value::None, Value::Int(0));
+    }
+
+    // Exercising the owned-string `PartialEq<Value>` impls (`String`, `Box<str>`)
+    // is the point here, so comparing an owned instance is intentional.
+    #[allow(clippy::cmp_owned)]
+    #[test]
+    fn test_none_is_never_a_string() {
+        // `Value::None` renders as `""` but must never equal a string, not even
+        // the empty one, through any string `PartialEq` impl (all share
+        // `Value::as_comparable_str`).
+        //
+        // (actual_eq, expected_eq, desc)
+        let cases: Vec<(bool, bool, &str)> = vec![
+            ("" == Value::None, false, "&str empty != None"),
+            ("x" == Value::None, false, "&str non-empty != None"),
+            (String::new() == Value::None, false, "String empty != None"),
+            (
+                Box::<str>::from("") == Value::None,
+                false,
+                "Box<str> empty != None",
+            ),
+            (Cow::Borrowed("") == Value::None, false, "Cow empty != None"),
+            (
+                Value::String("".into()) == Value::None,
+                false,
+                "Value::String != None",
+            ),
+            (
+                Value::None == Value::String("".into()),
+                false,
+                "None != Value::String",
+            ),
+            // The ordinary string fallback still works, including empty strings.
+            (
+                "" == Value::String("".into()),
+                true,
+                "empty str == empty Value::String",
+            ),
+            ("5" == Value::Int(5), true, "cross-type str == int"),
+            ("6" == Value::Int(5), false, "cross-type str != int"),
+        ];
+
+        for (actual, expected, desc) in cases {
+            assert_eq!(actual, expected, "Failed: {desc}");
+        }
+    }
+
+    #[test]
+    fn test_value_as_comparable_str() {
+        // `as_comparable_str` is the single source of the "None is never a
+        // string" rule.
+        let cases: Vec<(Value, Option<&str>, &str)> = vec![
+            (Value::None, None, "None has no comparable string"),
+            (
+                Value::String("abc".into()),
+                Some("abc"),
+                "String borrows as-is",
+            ),
+            (Value::Int(42), Some("42"), "Int renders as decimal"),
+            (
+                Value::from(vec![1i64, 2]),
+                None,
+                "collection has no comparable string",
+            ),
+            (
+                Value::from(vec!["a"]),
+                None,
+                "string collection has no comparable string",
+            ),
+        ];
+
+        for (value, expected, desc) in cases {
+            assert_eq!(
+                value.as_comparable_str().as_deref(),
+                expected,
+                "Failed: {desc}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_string_ordering_not_equal_to_collection_display() {
+        // A string that looks like a collection's Display output must not
+        // order equal to (or against) that collection.
+        let collection = Value::from(vec![1i64, 2]); // IntArray([1, 2])
+        assert_eq!(
+            "[1, 2]".partial_cmp(&collection),
+            None,
+            "string must not order vs IntArray"
+        );
+        assert_eq!(
+            collection.partial_cmp(&Value::from("[1, 2]")),
+            None,
+            "IntArray must not order vs matching string"
+        );
+        assert_eq!(
+            "[3]".partial_cmp(&collection),
+            None,
+            "non-matching string must not order vs IntArray"
+        );
+        assert_eq!(
+            "[1, 2]".partial_cmp(&Value::None),
+            None,
+            "string must not order vs None"
+        );
+        // Collections must still order between themselves.
+        let other = Value::from(vec![1i64, 3]);
+        assert_eq!(collection.partial_cmp(&other), Some(Ordering::Less));
+        // Scalar string vs scalar int still orders (existing behavior).
+        assert_eq!("abc".partial_cmp(&Value::from("abd")), Some(Ordering::Less));
+    }
+
+    #[test]
+    fn test_string_is_not_equal_to_collection_display() {
+        // A string that happens to look like a collection's `Display` output
+        // must not compare equal to that collection.
+        assert_ne!(Value::String("[1, 2]".into()), Value::from(vec![1i64, 2]));
+        assert!(!("[1, 2]" == Value::from(vec![1i64, 2])));
     }
 
     #[test]

@@ -1,12 +1,12 @@
-use crate::Value;
+use crate::{DnfValue, Value};
 use std::cmp::Ordering;
 use std::fmt;
 
 /// Direction of an ordered comparison.
 ///
-/// Combined with [`Op::is_inverse`] to form the four ordering operators:
-/// `Greater` + `false` = `>`, `Greater` + `true` = `<=`, `Less` + `false` =
-/// `<`, `Less` + `true` = `>=`.
+/// With [`Op::is_inverse`] this forms the four ordering operators: `Greater` +
+/// `false` = `>`, `Greater` + `true` = `<=`, `Less` + `false` = `<`, `Less` +
+/// `true` = `>=`.
 ///
 /// # Examples
 ///
@@ -28,12 +28,10 @@ pub enum ComparisonOrdering {
 
 /// Underlying operator without negation.
 ///
-/// Pair with [`Op::is_inverse`] to recover the surface-level operator name
-/// (`CONTAINS` vs `NOT CONTAINS`, etc.). Use [`Op::base`] to extract from an
-/// existing [`Op`].
+/// Pair with [`Op::is_inverse`] to get the surface operator name (`CONTAINS` vs
+/// `NOT CONTAINS`). Use [`Op::base`] to extract it from an [`Op`].
 ///
-/// This enum is `#[non_exhaustive]`: new variants may be added in future
-/// versions without a major bump.
+/// `#[non_exhaustive]`: new variants may be added without a major bump.
 ///
 /// # Examples
 ///
@@ -70,11 +68,9 @@ pub enum BaseOperator {
 
 /// A query operator with an optional negation flag.
 ///
-/// Pairs a [`BaseOperator`] with an `inverse` bit so that negations like
-/// `NOT CONTAINS` and `!=` share their evaluation logic with their
-/// non-negated counterpart. Construct via the associated constants
-/// ([`Op::EQ`], [`Op::GT`], etc.) or [`Op::custom`] for a registered
-/// operator.
+/// Pairs a [`BaseOperator`] with an `inverse` bit, so negations like `NOT
+/// CONTAINS` and `!=` share the evaluation logic of their non-negated form.
+/// Build via the constants ([`Op::EQ`], [`Op::GT`]) or [`Op::custom`].
 ///
 /// # Examples
 ///
@@ -85,11 +81,28 @@ pub enum BaseOperator {
 /// assert!(Op::NE.is_inverse());
 /// assert_eq!(Op::EQ.base(), Op::NE.base());
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Op {
     pub(crate) base: BaseOperator,
     pub(crate) inverse: bool,
+}
+
+/// Outcome of interpreting a `BETWEEN` operand for a scalar field.
+///
+/// The three outcomes differ in how `inverse` applies:
+/// [`Inapplicable`](Self::Inapplicable) is a hard `false` (even for `NOT
+/// BETWEEN`), [`Empty`](Self::Empty) is a real range containing nothing (so
+/// `NOT BETWEEN` is `true`), and [`Bounds`](Self::Bounds) is the inclusive
+/// check.
+enum BetweenRange<T> {
+    /// The operand is not a numeric array with at least two bounds.
+    Inapplicable,
+    /// A well-formed range that clamps to empty for the field's type (e.g. a
+    /// negative bound on an unsigned field).
+    Empty,
+    /// An inclusive `[min, max]` range.
+    Bounds(T, T),
 }
 
 impl Op {
@@ -186,9 +199,8 @@ impl Op {
 
     /// Constructs a custom operator referenced by `name`.
     ///
-    /// The operator must be registered on the query's
-    /// [`OpRegistry`](crate::OpRegistry) before evaluation; an unregistered
-    /// custom operator evaluates to `false`.
+    /// Must be registered on the query's [`OpRegistry`](crate::OpRegistry)
+    /// before evaluation; an unregistered custom operator evaluates to `false`.
     pub fn custom(name: impl Into<Box<str>>) -> Self {
         Self {
             base: BaseOperator::Custom(name.into()),
@@ -198,8 +210,8 @@ impl Op {
 
     /// Constructs the negated form of a custom operator.
     ///
-    /// Equivalent to [`custom`](Self::custom) with the inverse flag set; the
-    /// result of the registered evaluator is negated.
+    /// Like [`custom`](Self::custom) but with the inverse flag set, so the
+    /// registered evaluator's result is negated.
     pub fn not_custom(name: impl Into<Box<str>>) -> Self {
         Self {
             base: BaseOperator::Custom(name.into()),
@@ -220,10 +232,9 @@ impl Op {
         matches!(self.base, BaseOperator::Custom(_))
     }
 
-    /// Returns the underlying [`BaseOperator`].
+    /// Returns the underlying [`BaseOperator`], stripped of the negation flag.
     ///
-    /// The base operator strips the negation flag; for example, both
-    /// [`Op::EQ`] and [`Op::NE`] return [`BaseOperator::Eq`].
+    /// For example, both [`Op::EQ`] and [`Op::NE`] return [`BaseOperator::Eq`].
     ///
     /// # Examples
     ///
@@ -258,77 +269,161 @@ impl Op {
         cmp.map(|ord| ord == want)
     }
 
-    /// Returns `true` if `value` is a well-formed range operand: a numeric array
-    /// with at least two bounds.
+    /// Resolves a `BETWEEN` operand to inclusive `i64` bounds.
     ///
-    /// This separates an *inapplicable* BETWEEN operand (a non-array, or a
-    /// non-numeric/too-short array) from a well-formed range that merely clamps
-    /// to *empty* for a given field type (e.g. a negative bound on an unsigned
-    /// field). The former makes BETWEEN false regardless of inversion; the latter
-    /// is a real empty range, so NOT BETWEEN is true.
+    /// A non-numeric or too-short array is
+    /// [`Inapplicable`](BetweenRange::Inapplicable); a range that clamps to
+    /// empty for `i64` (a lower bound above `i64::MAX`) is
+    /// [`Empty`](BetweenRange::Empty).
     #[inline]
-    fn is_numeric_range(value: &Value) -> bool {
+    fn between_range_i64(value: &Value) -> BetweenRange<i64> {
         match value {
-            Value::IntArray(arr) => arr.len() >= 2,
-            Value::UintArray(arr) => arr.len() >= 2,
-            Value::FloatArray(arr) => arr.len() >= 2,
-            _ => false,
-        }
-    }
-
-    /// Extract range bounds from a Value for BETWEEN operator.
-    /// Returns (min, max) as f64 for cross-type comparison.
-    #[inline]
-    fn extract_range_f64(value: &Value) -> Option<(f64, f64)> {
-        match value {
-            Value::IntArray(arr) if arr.len() >= 2 => Some((arr[0] as f64, arr[1] as f64)),
-            Value::UintArray(arr) if arr.len() >= 2 => Some((arr[0] as f64, arr[1] as f64)),
-            Value::FloatArray(arr) if arr.len() >= 2 => Some((arr[0], arr[1])),
-            _ => None,
-        }
-    }
-
-    /// Extract range bounds as i64 for integer comparison (avoids precision loss).
-    #[inline]
-    fn extract_range_i64(value: &Value) -> Option<(i64, i64)> {
-        match value {
-            Value::IntArray(arr) if arr.len() >= 2 => Some((arr[0], arr[1])),
+            Value::IntArray(arr) if arr.len() >= 2 => BetweenRange::Bounds(arr[0], arr[1]),
             Value::UintArray(arr) if arr.len() >= 2 => {
-                // A lower bound above i64::MAX leaves no i64 in range; an upper
-                // bound above it is clamped.
-                let min = i64::try_from(arr[0]).ok()?;
-                let max = i64::try_from(arr[1]).unwrap_or(i64::MAX);
-                Some((min, max))
+                // Lower bound above i64::MAX leaves no i64 in range; upper bound
+                // above it is clamped.
+                let Ok(min) = i64::try_from(arr[0]) else {
+                    return BetweenRange::Empty;
+                };
+                BetweenRange::Bounds(min, i64::try_from(arr[1]).unwrap_or(i64::MAX))
             }
             Value::FloatArray(arr) if arr.len() >= 2 => {
-                // Convert to i64 (truncates towards zero)
-                Some((arr[0] as i64, arr[1] as i64))
+                // Ceil the lower and floor the upper bound: plain `as i64`
+                // truncates toward zero, letting e.g. `10 BETWEEN [10.7, 100]`
+                // stay true on an int field.
+                let min_f = arr[0].ceil();
+                let max_f = arr[1].floor();
+                if min_f.is_nan() || max_f.is_nan() {
+                    // NaN bound is malformed. (±inf saturates via `as i64`.)
+                    return BetweenRange::Inapplicable;
+                }
+                // Nearest f64 to i64::MAX is 2^63; a lower bound at or above it
+                // leaves no i64 in range.
+                if min_f >= 9223372036854775808.0 {
+                    return BetweenRange::Empty;
+                }
+                // `as i64` saturates, clamping very negative minima to i64::MIN.
+                let min = min_f.max(-9223372036854775808.0) as i64;
+                let max = max_f as i64;
+                if min > max {
+                    return BetweenRange::Empty;
+                }
+                BetweenRange::Bounds(min, max)
             }
-            _ => None,
+            _ => BetweenRange::Inapplicable,
         }
     }
 
-    /// Extract range bounds as u64 for unsigned integer comparison.
+    /// Resolves a `BETWEEN` operand to inclusive `u64` bounds.
+    ///
+    /// The unsigned mirror of [`between_range_i64`](Self::between_range_i64):
+    /// negative bounds are clamped, or yield [`Empty`](BetweenRange::Empty) when
+    /// they leave no `u64` in range.
     #[inline]
-    fn extract_range_u64(value: &Value) -> Option<(u64, u64)> {
+    fn between_range_u64(value: &Value) -> BetweenRange<u64> {
         match value {
-            Value::UintArray(arr) if arr.len() >= 2 => Some((arr[0], arr[1])),
+            Value::UintArray(arr) if arr.len() >= 2 => BetweenRange::Bounds(arr[0], arr[1]),
             Value::IntArray(arr) if arr.len() >= 2 => {
                 // A negative lower bound is clamped to 0; a negative upper bound
                 // leaves no u64 in range.
                 let min = u64::try_from(arr[0]).unwrap_or(0);
-                let max = u64::try_from(arr[1]).ok()?;
-                Some((min, max))
+                let Ok(max) = u64::try_from(arr[1]) else {
+                    return BetweenRange::Empty;
+                };
+                BetweenRange::Bounds(min, max)
             }
             Value::FloatArray(arr) if arr.len() >= 2 => {
-                // `as u64` saturates, so a negative lower bound becomes 0.
-                if arr[1] >= 0.0 {
-                    Some((arr[0] as u64, arr[1] as u64))
-                } else {
-                    None
+                // Ceil the lower and floor the upper bound: plain `as u64`
+                // truncates toward zero, letting `5 BETWEEN [5.1, 10]` stay true
+                // on a uint field. `as u64` saturates, clamping a negative lower
+                // bound to 0.
+                let min_f = arr[0].ceil();
+                let max_f = arr[1].floor();
+                if min_f.is_nan() || max_f.is_nan() {
+                    // NaN bound is malformed. (+inf saturates via `as u64`.)
+                    return BetweenRange::Inapplicable;
                 }
+                // A negative upper bound leaves no u64 in range.
+                if max_f < 0.0 {
+                    return BetweenRange::Empty;
+                }
+                // Nearest f64 to u64::MAX is 2^64; a lower bound at or above it
+                // leaves no u64 in range.
+                if min_f >= 18446744073709551616.0 {
+                    return BetweenRange::Empty;
+                }
+                let min = min_f.max(0.0) as u64;
+                let max = max_f as u64;
+                if min > max {
+                    return BetweenRange::Empty;
+                }
+                BetweenRange::Bounds(min, max)
             }
-            _ => None,
+            _ => BetweenRange::Inapplicable,
+        }
+    }
+
+    /// Resolves a `BETWEEN` operand to inclusive `f64` bounds for cross-type
+    /// comparison. Any well-formed numeric range extracts, so this never yields
+    /// [`Empty`](BetweenRange::Empty).
+    #[inline]
+    fn between_range_f64(value: &Value) -> BetweenRange<f64> {
+        match value {
+            Value::IntArray(arr) if arr.len() >= 2 => {
+                BetweenRange::Bounds(arr[0] as f64, arr[1] as f64)
+            }
+            Value::UintArray(arr) if arr.len() >= 2 => {
+                BetweenRange::Bounds(arr[0] as f64, arr[1] as f64)
+            }
+            Value::FloatArray(arr) if arr.len() >= 2 => BetweenRange::Bounds(arr[0], arr[1]),
+            _ => BetweenRange::Inapplicable,
+        }
+    }
+
+    /// Resolves a `BETWEEN` operand into an [`f32`] range.
+    ///
+    /// Mirrors [`between_range_f64`](Self::between_range_f64) but narrows the
+    /// bounds to [`f32`] to compare in the same precision as an `f32` field. A
+    /// too-short array is [`Inapplicable`](BetweenRange::Inapplicable).
+    #[inline]
+    fn between_range_f32(value: &Value) -> BetweenRange<f32> {
+        match value {
+            Value::IntArray(arr) if arr.len() >= 2 => {
+                BetweenRange::Bounds(arr[0] as f32, arr[1] as f32)
+            }
+            Value::UintArray(arr) if arr.len() >= 2 => {
+                BetweenRange::Bounds(arr[0] as f32, arr[1] as f32)
+            }
+            Value::FloatArray(arr) if arr.len() >= 2 => {
+                BetweenRange::Bounds(arr[0] as f32, arr[1] as f32)
+            }
+            _ => BetweenRange::Inapplicable,
+        }
+    }
+
+    /// Applies a string operator (`CONTAINS` / `STARTS WITH` / `ENDS WITH`) to a
+    /// stringified scalar field.
+    ///
+    /// A [`Value::None`] operand (an unresolvable reference) never matches: it
+    /// renders as `""`, which every string contains/starts/ends with. The guard
+    /// lives here once. Non-string operators yield `false`.
+    #[inline]
+    fn str_match(op: &BaseOperator, haystack: &str, value: &Value) -> bool {
+        value
+            .as_comparable_str()
+            .is_some_and(|needle| Self::str_apply(op, haystack, needle.as_ref()))
+    }
+
+    /// Applies a resolved string operator to an already-extracted needle.
+    ///
+    /// Operators that are not string operators yield `false`.
+    #[inline]
+    fn str_apply(op: &BaseOperator, haystack: &str, needle: &str) -> bool {
+        match op {
+            BaseOperator::Contains => haystack.contains(needle),
+            BaseOperator::StartsWith => haystack.starts_with(needle),
+            BaseOperator::EndsWith => haystack.ends_with(needle),
+            _ => false,
         }
     }
 
@@ -341,37 +436,71 @@ impl Op {
                 Some(r) => r,
                 None => return false,
             },
-            BaseOperator::Contains => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let needle = value.to_string_repr();
-                    field.contains(needle.as_ref())
-                }
+            BaseOperator::Contains | BaseOperator::StartsWith | BaseOperator::EndsWith => {
+                Self::str_match(&self.base, field, value)
             }
-            BaseOperator::StartsWith => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let prefix = value.to_string_repr();
-                    field.starts_with(prefix.as_ref())
-                }
-            }
-            BaseOperator::EndsWith => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let suffix = value.to_string_repr();
-                    field.ends_with(suffix.as_ref())
-                }
-            }
-            BaseOperator::AnyOf => Self::scalar_str_any_of(field, value),
-            BaseOperator::AllOf => Self::scalar_str_all_of(field, value),
+            // A scalar is a one-element collection, so membership delegates to
+            // the shared iterator path. The string arms keep a borrowed-`&str`
+            // fast path to stay allocation-free (the generic path allocates a
+            // `Value` per option).
+            BaseOperator::AnyOf => match value {
+                Value::StringArray(opts) => opts.iter().any(|s| s.as_ref() == field),
+                Value::StringSet(opts) => opts.contains(field),
+                _ => Self::iter_any_of(std::iter::once(&field), value),
+            },
+            BaseOperator::AllOf => match value {
+                Value::StringArray(req) => req.iter().all(|s| s.as_ref() == field),
+                Value::StringSet(req) => match req.len() {
+                    0 => true,
+                    1 => req.contains(field),
+                    _ => false,
+                },
+                _ => Self::iter_all_of(std::iter::once(&field), value),
+            },
             BaseOperator::Between => return false,
             BaseOperator::Custom(_) => return false, // Custom ops handled at query level
+        };
+        self.inverse ^ result
+    }
+
+    /// Compares a numeric `field` against a query `value` for every scalar
+    /// operator, shared across `i64` / `u64` / `f64` / `f32`.
+    ///
+    /// `resolve` maps a `BETWEEN` operand to the type-specific range; every
+    /// other arm is generic over the field type's `PartialEq`/`PartialOrd<Value>`
+    /// (and `Display`) impls. String operators resolve the needle before
+    /// formatting `field`, so a non-string operand costs no allocation.
+    #[inline]
+    fn scalar_num<T>(
+        &self,
+        field: T,
+        value: &Value,
+        resolve: impl Fn(&Value) -> BetweenRange<T>,
+    ) -> bool
+    where
+        T: PartialOrd + PartialEq<Value> + PartialOrd<Value> + std::fmt::Display + DnfValue,
+    {
+        let result = match &self.base {
+            BaseOperator::Eq => field == *value,
+            BaseOperator::Comparison(ord) => match Self::ordered(field.partial_cmp(value), ord) {
+                Some(r) => r,
+                None => return false,
+            },
+            BaseOperator::Contains | BaseOperator::StartsWith | BaseOperator::EndsWith => {
+                value.as_comparable_str().is_some_and(|needle| {
+                    Self::str_apply(&self.base, &field.to_string(), needle.as_ref())
+                })
+            }
+            BaseOperator::Between => match resolve(value) {
+                // Inapplicable is false regardless of inversion; an empty range
+                // is real, so the `inverse` xor below makes NOT BETWEEN true.
+                BetweenRange::Inapplicable => return false,
+                BetweenRange::Empty => false,
+                BetweenRange::Bounds(min, max) => field >= min && field <= max,
+            },
+            BaseOperator::AnyOf => Self::iter_any_of(std::iter::once(&field), value),
+            BaseOperator::AllOf => Self::iter_all_of(std::iter::once(&field), value),
+            BaseOperator::Custom(_) => return false,
         };
         self.inverse ^ result
     }
@@ -379,169 +508,31 @@ impl Op {
     /// Compare a signed integer field against a query value.
     #[inline]
     pub(crate) fn scalar_int(&self, field: i64, value: &Value) -> bool {
-        let result = match &self.base {
-            BaseOperator::Eq => field == *value,
-            BaseOperator::Comparison(ord) => match Self::ordered(field.partial_cmp(value), ord) {
-                Some(r) => r,
-                None => return false,
-            },
-            BaseOperator::Contains => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let needle = value.to_string_repr();
-                    field.to_string().contains(needle.as_ref())
-                }
-            }
-            BaseOperator::StartsWith => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let prefix = value.to_string_repr();
-                    field.to_string().starts_with(prefix.as_ref())
-                }
-            }
-            BaseOperator::EndsWith => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let suffix = value.to_string_repr();
-                    field.to_string().ends_with(suffix.as_ref())
-                }
-            }
-            BaseOperator::Between => {
-                // An inapplicable operand (not a range) is false regardless of
-                // inversion; a well-formed range that is empty after clamping
-                // (e.g. a lower bound above `i64::MAX`) yields `false` here, which
-                // the `inverse` xor below turns into `true` for NOT BETWEEN.
-                if !Self::is_numeric_range(value) {
-                    return false;
-                }
-                match Self::extract_range_i64(value) {
-                    Some((min, max)) => field >= min && field <= max,
-                    None => false,
-                }
-            }
-            BaseOperator::AnyOf => Self::scalar_any_of(&field, value),
-            BaseOperator::AllOf => Self::scalar_all_of(&field, value),
-            BaseOperator::Custom(_) => return false,
-        };
-        self.inverse ^ result
+        self.scalar_num(field, value, Self::between_range_i64)
     }
 
     /// Compare an unsigned integer field against a query value.
     #[inline]
     pub(crate) fn scalar_uint(&self, field: u64, value: &Value) -> bool {
-        let result = match &self.base {
-            BaseOperator::Eq => field == *value,
-            BaseOperator::Comparison(ord) => match Self::ordered(field.partial_cmp(value), ord) {
-                Some(r) => r,
-                None => return false,
-            },
-            BaseOperator::Contains => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let needle = value.to_string_repr();
-                    field.to_string().contains(needle.as_ref())
-                }
-            }
-            BaseOperator::StartsWith => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let prefix = value.to_string_repr();
-                    field.to_string().starts_with(prefix.as_ref())
-                }
-            }
-            BaseOperator::EndsWith => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let suffix = value.to_string_repr();
-                    field.to_string().ends_with(suffix.as_ref())
-                }
-            }
-            BaseOperator::Between => {
-                // An inapplicable operand (not a range) is false regardless of
-                // inversion; a well-formed range that is empty after clamping
-                // (e.g. a negative upper bound on this unsigned field) yields
-                // `false` here, which the `inverse` xor below turns into `true`
-                // for NOT BETWEEN.
-                if !Self::is_numeric_range(value) {
-                    return false;
-                }
-                match Self::extract_range_u64(value) {
-                    Some((min, max)) => field >= min && field <= max,
-                    None => false,
-                }
-            }
-            BaseOperator::AnyOf => Self::scalar_any_of(&field, value),
-            BaseOperator::AllOf => Self::scalar_all_of(&field, value),
-            BaseOperator::Custom(_) => return false,
-        };
-        self.inverse ^ result
+        self.scalar_num(field, value, Self::between_range_u64)
     }
 
     /// Compare a float field against a query value.
     #[inline]
     pub(crate) fn scalar_float(&self, field: f64, value: &Value) -> bool {
-        let result = match &self.base {
-            BaseOperator::Eq => field == *value,
-            BaseOperator::Comparison(ord) => match Self::ordered(field.partial_cmp(value), ord) {
-                Some(r) => r,
-                None => return false,
-            },
-            BaseOperator::Contains => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let needle = value.to_string_repr();
-                    field.to_string().contains(needle.as_ref())
-                }
-            }
-            BaseOperator::StartsWith => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let prefix = value.to_string_repr();
-                    field.to_string().starts_with(prefix.as_ref())
-                }
-            }
-            BaseOperator::EndsWith => {
-                // If the query value is None, return false (unresolvable reference -> false)
-                if let Value::None = value {
-                    false
-                } else {
-                    let suffix = value.to_string_repr();
-                    field.to_string().ends_with(suffix.as_ref())
-                }
-            }
-            BaseOperator::Between => {
-                // An inapplicable operand (not a range) is false regardless of
-                // inversion. A well-formed numeric range always extracts here, so
-                // the `None` arm is unreachable but kept for symmetry.
-                if !Self::is_numeric_range(value) {
-                    return false;
-                }
-                match Self::extract_range_f64(value) {
-                    Some((min, max)) => field >= min && field <= max,
-                    None => false,
-                }
-            }
-            BaseOperator::AnyOf => Self::scalar_any_of(&field, value),
-            BaseOperator::AllOf => Self::scalar_all_of(&field, value),
-            BaseOperator::Custom(_) => return false,
-        };
-        self.inverse ^ result
+        self.scalar_num(field, value, Self::between_range_f64)
+    }
+
+    /// Compares an [`f32`] field against a query value in [`f32`] precision.
+    ///
+    /// The field is *not* widened to [`f64`]; the operand is narrowed to [`f32`]
+    /// instead, so the field compares in the precision it was stored with.
+    /// `0.1_f32` matches `== 0.1` whether the operand came as an `f32` literal
+    /// (builder) or an `f64` parsed from `"0.1"` (parser). Widening both to
+    /// [`f64`] would expose the ~1.5e-9 gap and wrongly fail.
+    #[inline]
+    pub(crate) fn scalar_f32(&self, field: f32, value: &Value) -> bool {
+        self.scalar_num(field, value, Self::between_range_f32)
     }
 
     /// Compare a boolean field against a query value.
@@ -558,116 +549,23 @@ impl Op {
             BaseOperator::Contains | BaseOperator::StartsWith | BaseOperator::EndsWith => {
                 return false;
             }
-            BaseOperator::AnyOf => Self::scalar_any_of(&field, value),
-            BaseOperator::AllOf => Self::scalar_all_of(&field, value),
+            BaseOperator::AnyOf => Self::iter_any_of(std::iter::once(&field), value),
+            BaseOperator::AllOf => Self::iter_all_of(std::iter::once(&field), value),
             BaseOperator::Between => return false,
             BaseOperator::Custom(_) => return false,
         };
         self.inverse ^ result
     }
 
-    /// `ANY OF` / `IN` for a string scalar field.
-    ///
-    /// For a `StringSet`, membership is an O(1) `contains` lookup against the
-    /// borrowed field. For a `StringArray`, the field's [`Value`] is built once
-    /// before the scan, so membership is decided without allocating a `Value`
-    /// for every element (the generic [`scalar_any_of`](Self::scalar_any_of)
-    /// would wrap each element in turn). Non-string operands fall back to that
-    /// generic path so cross-type matches (e.g. `"5" IN [5]`) keep working.
-    fn scalar_str_any_of(field: &str, value: &Value) -> bool {
-        match value {
-            Value::StringArray(opts) => {
-                let needle = Value::from(field);
-                opts.iter().any(|s| **s == needle)
-            }
-            Value::StringSet(opts) => opts.contains(field),
-            _ => Self::scalar_any_of(&field, value),
-        }
-    }
-
-    /// `ALL OF` for a string scalar field.
-    ///
-    /// The string-operand mirror of [`scalar_str_any_of`](Self::scalar_str_any_of).
-    /// Set elements are unique, so `ALL OF` can hold only for an empty set
-    /// (vacuously true) or a single element equal to the field — decided with an
-    /// O(1) `contains`. For an array, the field's [`Value`] is built once and
-    /// every element compared against it without per-element allocation.
-    /// Non-string operands fall back to the generic
-    /// [`scalar_all_of`](Self::scalar_all_of).
-    fn scalar_str_all_of(field: &str, value: &Value) -> bool {
-        match value {
-            Value::StringArray(req) => {
-                let needle = Value::from(field);
-                req.iter().all(|s| **s == needle)
-            }
-            Value::StringSet(req) => match req.len() {
-                0 => true,
-                1 => req.contains(field),
-                _ => false,
-            },
-            _ => Self::scalar_all_of(&field, value),
-        }
-    }
-
-    /// Returns `true` if `field` equals any element of the collection `value`.
-    ///
-    /// Backs `ANY OF` / `IN` on a scalar field: the field matches when it is a
-    /// member of the operand array or set. Numeric elements are compared
-    /// cross-type, so an integer field can match a float-array element and vice
-    /// versa. A non-collection operand degrades to an equality check.
-    fn scalar_any_of<T>(field: &T, value: &Value) -> bool
-    where
-        T: PartialEq<Value>,
-    {
-        match value {
-            Value::StringArray(opts) => opts.iter().any(|s| *field == Value::from(s.as_ref())),
-            Value::StringSet(opts) => opts.iter().any(|s| *field == Value::from(s.as_ref())),
-            Value::IntArray(opts) => opts.iter().any(|&x| *field == Value::Int(x)),
-            Value::IntSet(opts) => opts.iter().any(|&x| *field == Value::Int(x)),
-            Value::UintArray(opts) => opts.iter().any(|&x| *field == Value::Uint(x)),
-            Value::UintSet(opts) => opts.iter().any(|&x| *field == Value::Uint(x)),
-            Value::FloatArray(opts) => opts.iter().any(|&x| *field == Value::Float(x)),
-            Value::BoolArray(opts) => opts.iter().any(|&x| *field == Value::Bool(x)),
-            Value::BoolSet(opts) => opts.iter().any(|&x| *field == Value::Bool(x)),
-            other => *field == *other,
-        }
-    }
-
-    /// Returns `true` if `field` equals every element of the collection `value`.
-    ///
-    /// Backs `ALL OF` on a scalar field: a scalar holds a single value, so this
-    /// holds only when every operand element equals the field. An empty operand
-    /// is vacuously `true`, matching the collection `ALL OF`. A non-collection
-    /// operand degrades to an equality check.
-    fn scalar_all_of<T>(field: &T, value: &Value) -> bool
-    where
-        T: PartialEq<Value>,
-    {
-        match value {
-            Value::StringArray(req) => req.iter().all(|s| *field == Value::from(s.as_ref())),
-            Value::StringSet(req) => req.iter().all(|s| *field == Value::from(s.as_ref())),
-            Value::IntArray(req) => req.iter().all(|&x| *field == Value::Int(x)),
-            Value::IntSet(req) => req.iter().all(|&x| *field == Value::Int(x)),
-            Value::UintArray(req) => req.iter().all(|&x| *field == Value::Uint(x)),
-            Value::UintSet(req) => req.iter().all(|&x| *field == Value::Uint(x)),
-            Value::FloatArray(req) => req.iter().all(|&x| *field == Value::Float(x)),
-            Value::BoolArray(req) => req.iter().all(|&x| *field == Value::Bool(x)),
-            Value::BoolSet(req) => req.iter().all(|&x| *field == Value::Bool(x)),
-            other => *field == *other,
-        }
-    }
-
     /// Applies the operator to an iterator of field values.
     ///
-    /// Used by [`DnfField`](crate::DnfField) implementations for collection
-    /// fields (such as `Vec<T>` and `HashSet<T>`); the iterator yields
-    /// references to the contained items, which must be directly comparable
-    /// against [`Value`] without allocating an intermediate
-    /// [`Value`] wrapper.
+    /// Used by [`DnfField`](crate::DnfField) impls for collection fields (`Vec<T>`,
+    /// `HashSet<T>`); the iterator yields item references of a type implementing
+    /// [`DnfValue`], which compares against [`Value`] without an intermediate
+    /// `Value` wrapper.
     ///
-    /// `BETWEEN` returns `false` for collections (it is a scalar operator).
-    /// Custom operators are not applied here — they are dispatched at the
-    /// [`DnfQuery`](crate::DnfQuery) level via the registry.
+    /// `BETWEEN` returns `false` for collections (it is scalar). Custom operators
+    /// are dispatched at the [`DnfQuery`](crate::DnfQuery) level via the registry.
     ///
     /// # Examples
     ///
@@ -680,37 +578,32 @@ impl Op {
     /// ```
     pub fn any<'a, I, T>(&self, mut field_iter: I, query_value: &Value) -> bool
     where
-        I: ExactSizeIterator<Item = &'a T> + Clone,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
+        I: Iterator<Item = &'a T> + Clone,
+        T: 'a + DnfValue,
     {
         let result = match &self.base {
             BaseOperator::Eq => Self::iter_eq(field_iter, query_value),
-            BaseOperator::Comparison(ordering) => {
-                match Self::iter_cmp(field_iter, query_value, ordering) {
-                    Some(r) => r,
-                    None => return false,
-                }
-            }
+            BaseOperator::Comparison(_) => return false, // not for collections
             BaseOperator::Contains => field_iter.any(|item| item == query_value),
-            BaseOperator::StartsWith => Self::iter_starts_with(field_iter, query_value),
-            BaseOperator::EndsWith => Self::iter_ends_with(field_iter, query_value),
+            BaseOperator::StartsWith => return false, // not for collections
+            BaseOperator::EndsWith => return false,   // not for collections
             BaseOperator::AllOf => Self::iter_all_of(field_iter, query_value),
             BaseOperator::AnyOf => Self::iter_any_of(field_iter, query_value),
-            BaseOperator::Between => return false, // BETWEEN doesn't apply to collections
+            BaseOperator::Between => return false, // scalar only
             BaseOperator::Custom(_) => return false,
         };
 
         self.inverse ^ result
     }
 
-    /// Eq operator: collection equals single value only if it has exactly one matching element
+    /// Returns `true` if the collection has exactly one element equal to the value.
     fn iter_eq<'a, I, T>(mut field_iter: I, query_value: &Value) -> bool
     where
         I: Iterator<Item = &'a T>,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
+        T: 'a + DnfValue,
     {
         if let Some(first) = field_iter.next() {
-            // Multiple elements - can't equal single value
+            // More than one element can't equal a single value.
             if field_iter.next().is_some() {
                 false
             } else {
@@ -721,62 +614,14 @@ impl Op {
         }
     }
 
-    /// Comparison operator: use first element for comparison.
+    /// Returns `true` if every distinct query value exists in the field.
     ///
-    /// Returns `None` for an empty collection or incomparable operands.
-    fn iter_cmp<'a, I, T>(
-        mut field_iter: I,
-        query_value: &Value,
-        ordering: &ComparisonOrdering,
-    ) -> Option<bool>
-    where
-        I: Iterator<Item = &'a T>,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
-    {
-        let first = field_iter.next()?;
-        Self::ordered(first.partial_cmp(query_value), ordering)
-    }
-
-    /// StartsWith operator: check if first element equals query_value
-    fn iter_starts_with<'a, I, T>(mut field_iter: I, query_value: &Value) -> bool
-    where
-        I: Iterator<Item = &'a T>,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
-    {
-        if let Some(first) = field_iter.next() {
-            first == query_value
-        } else {
-            false
-        }
-    }
-
-    /// EndsWith operator: check if last element equals query_value
-    fn iter_ends_with<'a, I, T>(field_iter: I, query_value: &Value) -> bool
-    where
-        I: Iterator<Item = &'a T>,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
-    {
-        if let Some(last) = field_iter.last() {
-            last == query_value
-        } else {
-            false
-        }
-    }
-
-    /// AllOf operator: all distinct values in query must exist in field.
-    ///
-    /// Uses bitmask tracking for numeric types - no allocation, O(n*m) where
-    /// n = field size and m = required size. Optimized for small m (typical case).
-    /// Uses as_*() methods for fast direct comparison when field type matches.
-    ///
-    /// Examples:
-    /// - ALL OF ["a", "b", "a"] is equivalent to ALL OF ["a", "b"]
-    /// - Field ["a", "b", "c"] matches both queries (contains all distinct values)
-    /// - Field ["a", "a", "a"] does NOT match ALL OF ["a", "b"] (missing "b")
+    /// Duplicate query values are ignored. O(n*m) in field and required sizes,
+    /// with no allocation for the numeric specializations; tuned for small m.
     fn iter_all_of<'a, I, T>(field_iter: I, query_value: &Value) -> bool
     where
-        I: ExactSizeIterator<Item = &'a T> + Clone,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
+        I: Iterator<Item = &'a T> + Clone,
+        T: 'a + DnfValue,
     {
         match query_value {
             // Strings
@@ -789,37 +634,44 @@ impl Op {
             Value::UintArray(req) => Self::all_of_uints(field_iter, req.iter().copied()),
             Value::UintSet(req) => Self::all_of_uints(field_iter, req.iter().copied()),
 
+            // Floats
+            Value::FloatArray(req) => Self::all_of_floats(field_iter, req.iter().copied()),
+
             // Bools
             Value::BoolArray(req) => Self::all_of_bools(field_iter, req.iter().copied()),
             Value::BoolSet(req) => Self::all_of_bools(field_iter, req.iter().copied()),
 
-            // Single value - check if it's in the field values
+            // Single value.
             _ => field_iter.clone().any(|item| item == query_value),
         }
     }
 
     /// Helper for ALL OF with string values.
     ///
-    /// TODO: allocates a `Box<str>` per option via `Value::from`; a zero-alloc
-    /// path (extraction with `O(1)` set lookups) remains possible.
+    /// String field items are compared as borrowed `&str`, so no `Value` is
+    /// allocated per required element. Non-string items fall back to the
+    /// cross-type `PartialEq<Value>` comparison.
     fn all_of_strs<'a, 'b, I, T, R, S>(field_iter: I, mut required: R) -> bool
     where
-        I: ExactSizeIterator<Item = &'a T> + Clone,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
+        I: Iterator<Item = &'a T> + Clone,
+        T: 'a + DnfValue,
         R: Iterator<Item = &'b S>,
         S: 'b + AsRef<str> + ?Sized,
     {
         required.all(|req| {
-            let v = Value::from(req.as_ref());
-            field_iter.clone().any(|item| item == &v)
+            let req = req.as_ref();
+            field_iter.clone().any(|item| match item.as_dnf_str() {
+                Some(found) => found == req,
+                None => item == &Value::from(req),
+            })
         })
     }
 
     /// Helper for ALL OF with i64 values.
     fn all_of_ints<'a, I, T, R>(field_iter: I, mut required: R) -> bool
     where
-        I: ExactSizeIterator<Item = &'a T> + Clone,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
+        I: Iterator<Item = &'a T> + Clone,
+        T: 'a + DnfValue,
         R: Iterator<Item = i64>,
     {
         required.all(|req| field_iter.clone().any(|item| item == &Value::Int(req)))
@@ -828,18 +680,28 @@ impl Op {
     /// Helper for ALL OF with u64 values.
     fn all_of_uints<'a, I, T, R>(field_iter: I, mut required: R) -> bool
     where
-        I: ExactSizeIterator<Item = &'a T> + Clone,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
+        I: Iterator<Item = &'a T> + Clone,
+        T: 'a + DnfValue,
         R: Iterator<Item = u64>,
     {
         required.all(|req| field_iter.clone().any(|item| item == &Value::Uint(req)))
+    }
+
+    /// Helper for ALL OF with f64 values.
+    fn all_of_floats<'a, I, T, R>(field_iter: I, mut required: R) -> bool
+    where
+        I: Iterator<Item = &'a T> + Clone,
+        T: 'a + DnfValue,
+        R: Iterator<Item = f64>,
+    {
+        required.all(|req| field_iter.clone().any(|item| item == &Value::Float(req)))
     }
 
     /// Helper for ALL OF with bool values.
     fn all_of_bools<'a, I, T, R>(field_iter: I, required: R) -> bool
     where
         I: Iterator<Item = &'a T>,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
+        T: 'a + DnfValue,
         R: Iterator<Item = bool>,
     {
         // Bool: at most 2 distinct values
@@ -876,25 +738,26 @@ impl Op {
         found_true && found_false
     }
 
-    /// AnyOf operator: returns true if at least one field value matches any of the options.
+    /// Returns `true` if any field value equals any of the options.
     ///
-    /// Semantics: "field contains at least one of the search values"
-    ///
-    /// TODO: allocates a `Box<str>` per option via `Value::from`; a zero-alloc
-    /// path (extraction with `O(1)` set lookups) remains possible.
+    /// String field items are compared as borrowed `&str`; a `StringSet`
+    /// operand additionally uses `HashSet::contains`. Non-string items fall
+    /// back to the cross-type `PartialEq<Value>` comparison.
     fn iter_any_of<'a, I, T>(mut field_iter: I, query_value: &Value) -> bool
     where
         I: Iterator<Item = &'a T> + Clone,
-        T: 'a + PartialEq<Value> + PartialOrd<Value>,
+        T: 'a + DnfValue,
     {
         match query_value {
-            Value::StringArray(opts) => opts.iter().any(|opt| {
-                let v = Value::from(opt.as_ref());
-                field_iter.clone().any(|item| item == &v)
+            Value::StringArray(opts) => field_iter.any(|item| {
+                opts.iter().any(|opt| match item.as_dnf_str() {
+                    Some(s) => s == opt.as_ref(),
+                    None => item == &Value::from(opt.as_ref()),
+                })
             }),
-            Value::StringSet(opts) => opts.iter().any(|opt| {
-                let v = Value::from(opt.as_ref());
-                field_iter.clone().any(|item| item == &v)
+            Value::StringSet(opts) => field_iter.any(|item| match item.as_dnf_str() {
+                Some(s) => opts.contains(s),
+                None => opts.iter().any(|opt| item == &Value::from(opt.as_ref())),
             }),
 
             Value::IntArray(opts) => {
@@ -909,7 +772,9 @@ impl Op {
             Value::UintSet(opts) => {
                 field_iter.any(|item| opts.iter().any(|&opt| item == &Value::Uint(opt)))
             }
-
+            Value::FloatArray(opts) => {
+                field_iter.any(|item| opts.iter().any(|&opt| item == &Value::Float(opt)))
+            }
             Value::BoolArray(opts) => {
                 field_iter.any(|item| opts.iter().any(|&opt| item == &Value::Bool(opt)))
             }
@@ -921,10 +786,34 @@ impl Op {
             _ => field_iter.any(|item| item == query_value),
         }
     }
+
+    /// Returns a copy of this operator with `inverse` set to the given value.
+    ///
+    /// Useful for nested fields: iterate with the base operator, then invert at
+    /// the end.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dnf::{Op, BaseOperator, ComparisonOrdering};
+    ///
+    /// let op = Op::EQ;
+    /// let base_only = op.with_inverse(false);  // == without negation
+    /// let negated = op.with_inverse(true);    // != with negation
+    /// ```
+    pub fn with_inverse(&self, inverse: bool) -> Self {
+        Self {
+            base: self.base.clone(),
+            inverse,
+        }
+    }
 }
 
 impl fmt::Display for Op {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Exhaustive on purpose: a new `BaseOperator` variant must be handled
+        // here at compile time rather than panicking in a catch-all arm.
+        let prefix = if self.inverse { "NOT " } else { "" };
         match &self.base {
             BaseOperator::Eq if !self.inverse => write!(f, "=="),
             BaseOperator::Eq => write!(f, "!="),
@@ -941,18 +830,12 @@ impl fmt::Display for Op {
                     write!(f, "{}", name)
                 }
             }
-            base => {
-                let prefix = if self.inverse { "NOT " } else { "" };
-                match base {
-                    BaseOperator::Contains => write!(f, "{}CONTAINS", prefix),
-                    BaseOperator::StartsWith => write!(f, "{}STARTS WITH", prefix),
-                    BaseOperator::EndsWith => write!(f, "{}ENDS WITH", prefix),
-                    BaseOperator::AllOf => write!(f, "{}ALL OF", prefix),
-                    BaseOperator::AnyOf => write!(f, "{}IN", prefix),
-                    BaseOperator::Between => write!(f, "{}BETWEEN", prefix),
-                    _ => unreachable!(),
-                }
-            }
+            BaseOperator::Contains => write!(f, "{}CONTAINS", prefix),
+            BaseOperator::StartsWith => write!(f, "{}STARTS WITH", prefix),
+            BaseOperator::EndsWith => write!(f, "{}ENDS WITH", prefix),
+            BaseOperator::AllOf => write!(f, "{}ALL OF", prefix),
+            BaseOperator::AnyOf => write!(f, "{}IN", prefix),
+            BaseOperator::Between => write!(f, "{}BETWEEN", prefix),
         }
     }
 }
@@ -961,6 +844,25 @@ impl fmt::Display for Op {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn test_op_implements_eq_and_hash() {
+        // `Eq`: equal operators compare equal, distinct ones do not.
+        assert_eq!(Op::EQ, Op::EQ);
+        assert_ne!(Op::EQ, Op::NE);
+        assert_eq!(Op::GT, Op::GT);
+        assert_ne!(Op::GT, Op::GTE);
+
+        // `Hash` + `Eq`: equal ops dedupe in a `HashSet`, distinct ones don't.
+        let mut set = HashSet::new();
+        set.insert(Op::EQ);
+        set.insert(Op::NE);
+        set.insert(Op::EQ); // duplicate — must dedupe, not add a second entry
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(&Op::EQ));
+        assert!(set.contains(&Op::NE));
+        assert!(!set.contains(&Op::GT));
+    }
 
     #[test]
     fn test_comparison_operators() {
@@ -1721,6 +1623,111 @@ mod tests {
             assert_eq!(op.any(field.iter(), &query), expected, "Failed: {}", desc);
         }
 
+        // Float tests: `FloatArray` arms were previously missing from `iter_all_of`,
+        // so a `Vec<f64>` field always fell through to `item == query_value` (always
+        // false). See issue #7.
+        let field_float: [f64; 2] = [1.5, 2.5];
+        let empty_field_float: [f64; 0] = [];
+        let float_tests: Vec<TestCase<f64>> = vec![
+            (
+                Op::ALL_OF,
+                &field_float,
+                Value::from(vec![1.5_f64, 2.5]),
+                true,
+                "FloatArray: all present",
+            ),
+            (
+                Op::ALL_OF,
+                &field_float,
+                Value::from(vec![1.5_f64]),
+                true,
+                "FloatArray: subset (ALL OF [1.5])",
+            ),
+            (
+                Op::ALL_OF,
+                &field_float,
+                Value::from(vec![1.0_f64, 2.5]),
+                false,
+                "FloatArray: missing 1.0",
+            ),
+            (
+                Op::NOT_ALL_OF,
+                &field_float,
+                Value::from(vec![1.5_f64, 2.5]),
+                false,
+                "NOT ALL OF: all present",
+            ),
+            (
+                Op::NOT_ALL_OF,
+                &field_float,
+                Value::from(vec![1.0_f64, 2.5]),
+                true,
+                "NOT ALL OF: missing element",
+            ),
+            (
+                Op::ALL_OF,
+                &empty_field_float,
+                Value::from(Vec::<f64>::new()),
+                true,
+                "empty field + empty FloatArray: vacuously true",
+            ),
+            (
+                Op::ALL_OF,
+                &empty_field_float,
+                Value::from(vec![1.5_f64]),
+                false,
+                "empty field: missing required",
+            ),
+        ];
+
+        for (op, field, query, expected, desc) in float_tests {
+            assert_eq!(op.any(field.iter(), &query), expected, "Failed: {}", desc);
+        }
+
+        // Cross type (the "vice versa" of a float field): an integer field matched
+        // against a `FloatArray` query, compared through `PartialEq<Value>`.
+        let cross_type_all: Vec<TestCase<i64>> = vec![
+            (
+                Op::ALL_OF,
+                &field_int,
+                Value::from(vec![2.0_f64, 3.0]),
+                true,
+                "cross-type: i64 field matches FloatArray",
+            ),
+            (
+                Op::ALL_OF,
+                &field_int,
+                Value::from(vec![2.0_f64, 6.0]),
+                false,
+                "cross-type: i64 field missing 6.0",
+            ),
+        ];
+
+        for (op, field, query, expected, desc) in cross_type_all {
+            assert_eq!(op.any(field.iter(), &query), expected, "Failed: {}", desc);
+        }
+
+        let cross_type_uint_all: Vec<TestCase<u64>> = vec![
+            (
+                Op::ALL_OF,
+                &field_uint,
+                Value::from(vec![20.0_f64, 30.0]),
+                true,
+                "cross-type: u64 field matches FloatArray",
+            ),
+            (
+                Op::ALL_OF,
+                &field_uint,
+                Value::from(vec![20.0_f64, 40.0]),
+                false,
+                "cross-type: u64 field missing 40.0",
+            ),
+        ];
+
+        for (op, field, query, expected, desc) in cross_type_uint_all {
+            assert_eq!(op.any(field.iter(), &query), expected, "Failed: {}", desc);
+        }
+
         // Large sets (>64 elements)
         let large_field: Vec<i64> = (1..=100).collect();
         let large_tests = vec![
@@ -1928,6 +1935,60 @@ mod tests {
             assert_eq!(op.any(field.iter(), &query), expected, "Failed: {}", desc);
         }
 
+        // Float tests: `FloatArray` arms were previously missing from `iter_any_of`,
+        // so a `Vec<f64>` field always fell through to `item == query_value` (always
+        // false). See issue #7.
+        let field_float: [f64; 2] = [1.5, 2.5];
+        let empty_field_float: [f64; 0] = [];
+        let float_tests: Vec<TestCase<f64>> = vec![
+            (
+                Op::ANY_OF,
+                &field_float,
+                Value::from(vec![1.5_f64, 2.5]),
+                true,
+                "FloatArray: contains 1.5 or 2.5",
+            ),
+            (
+                Op::ANY_OF,
+                &field_float,
+                Value::from(vec![1.0_f64, 2.5]),
+                true,
+                "FloatArray: mixed int/float parse (IN [1, 2.5])",
+            ),
+            (
+                Op::ANY_OF,
+                &field_float,
+                Value::from(vec![9.5_f64, 10.0]),
+                false,
+                "FloatArray: contains none",
+            ),
+            (
+                Op::NOT_ANY_OF,
+                &field_float,
+                Value::from(vec![1.5_f64, 2.5]),
+                false,
+                "NOT ANY OF: contains one",
+            ),
+            (
+                Op::NOT_ANY_OF,
+                &field_float,
+                Value::from(vec![9.5_f64, 10.0]),
+                true,
+                "NOT ANY OF: contains none (NOT IN)",
+            ),
+            (
+                Op::ANY_OF,
+                &empty_field_float,
+                Value::from(vec![1.5_f64, 2.5]),
+                false,
+                "empty field returns false",
+            ),
+        ];
+
+        for (op, field, query, expected, desc) in float_tests {
+            assert_eq!(op.any(field.iter(), &query), expected, "Failed: {}", desc);
+        }
+
         // Edge cases
         let large_field: Vec<i64> = (1..=100).collect();
         let edge_tests = vec![
@@ -1966,6 +2027,64 @@ mod tests {
     }
 
     #[test]
+    fn test_string_membership_fast_path_and_fallback() {
+        // String field items take the borrowed `&str` fast path; numeric items
+        // fall back to `PartialEq<Value>`. Both must keep the same semantics for
+        // array and set operands, with and without inversion.
+        let strings = ["rust", "go", "dnf"];
+        let ints = [1i64, 42, 7];
+        let array = Value::from(vec!["rust", "42", "java"]);
+        let set = Value::string_set(["rust", "42", "java"]);
+
+        let cases: Vec<(bool, bool, &str)> = vec![
+            (
+                Op::ANY_OF.any(strings.iter(), &array),
+                true,
+                "array: string hit",
+            ),
+            (
+                Op::ANY_OF.any(strings.iter(), &set),
+                true,
+                "set: string hit",
+            ),
+            (
+                Op::ALL_OF.any(strings.iter(), &Value::from(vec!["rust", "go"])),
+                true,
+                "array: all strings present",
+            ),
+            (
+                Op::ALL_OF.any(strings.iter(), &Value::string_set(["rust", "go"])),
+                true,
+                "set: all strings present",
+            ),
+            (
+                Op::ANY_OF.any(ints.iter(), &array),
+                true,
+                "array: numeric cross-type hit",
+            ),
+            (
+                Op::ANY_OF.any(ints.iter(), &set),
+                true,
+                "set: numeric cross-type hit",
+            ),
+            (
+                Op::ALL_OF.any(ints.iter(), &Value::from(vec!["1", "42"])),
+                true,
+                "array: numeric cross-type all",
+            ),
+            (
+                Op::NOT_ANY_OF.any(strings.iter(), &Value::from(vec!["java", "python"])),
+                true,
+                "array: inverted miss",
+            ),
+        ];
+
+        for (actual, expected, desc) in cases {
+            assert_eq!(actual, expected, "Failed: {desc}");
+        }
+    }
+
+    #[test]
     fn test_operator_display() {
         let test_cases: Vec<(Op, &str)> = vec![
             (Op::EQ, "=="),
@@ -1995,56 +2114,381 @@ mod tests {
 
     #[test]
     fn test_scalar_float() {
-        // Test that NaN field values never match any comparison (as per SQL semantics)
         let nan = f64::NAN;
-        let f = &Value::Float(5.0);
-        let cases = vec![
-            // Test all comparison operators with NaN field values - they should always return false
-            Op::LTE,
-            Op::GTE,
-            Op::EQ,
-            Op::GT,
-            Op::LT,
+        // (field, op, operand, expected, desc)
+        let cases: Vec<(f64, Op, Value, bool, &str)> = vec![
+            // NaN field never matches any comparison (SQL semantics).
+            (
+                nan,
+                Op::LTE,
+                Value::Float(5.0),
+                false,
+                "NaN field <= 5.0 is false",
+            ),
+            (
+                nan,
+                Op::GTE,
+                Value::Float(5.0),
+                false,
+                "NaN field >= 5.0 is false",
+            ),
+            (
+                nan,
+                Op::EQ,
+                Value::Float(5.0),
+                false,
+                "NaN field == 5.0 is false",
+            ),
+            (
+                nan,
+                Op::GT,
+                Value::Float(5.0),
+                false,
+                "NaN field > 5.0 is false",
+            ),
+            (
+                nan,
+                Op::LT,
+                Value::Float(5.0),
+                false,
+                "NaN field < 5.0 is false",
+            ),
+            // A NaN operand never matches either.
+            (
+                nan,
+                Op::EQ,
+                Value::Float(f64::NAN),
+                false,
+                "NaN field == NaN value is false",
+            ),
+            (
+                5.0,
+                Op::EQ,
+                Value::Float(f64::NAN),
+                false,
+                "5.0 field == NaN value is false",
+            ),
+            // Regular float comparisons still work.
+            (5.0, Op::EQ, Value::Float(5.0), true, "5.0 == 5.0 is true"),
+            (3.0, Op::LT, Value::Float(5.0), true, "3.0 < 5.0 is true"),
+            (5.0, Op::GT, Value::Float(3.0), true, "5.0 > 3.0 is true"),
+            (5.0, Op::LTE, Value::Float(5.0), true, "5.0 <= 5.0 is true"),
+            (5.0, Op::GTE, Value::Float(5.0), true, "5.0 >= 5.0 is true"),
         ];
 
-        for case in cases {
+        for (field, op, operand, expected, desc) in cases {
+            assert_eq!(op.scalar_float(field, &operand), expected, "Failed: {desc}");
+        }
+    }
+
+    #[test]
+    fn test_scalar_f32_compares_in_f32_precision() {
+        // Regression for E5: an `f32` field must compare in `f32` precision so
+        // it matches an operand regardless of whether it arrived as an `f32`
+        // literal (builder) or an `f64` parsed from a decimal string (parser).
+        //
+        // The two 0.1 operands below are *different* `f64` bit patterns:
+        //   parser:  Value::Float(0.1_f64)          == 0.1000000000000000055…
+        //   builder: Value::Float(0.1_f32 as f64)   == 0.1000000014901161…
+        // Widening the field to `f64` (the old behavior) made `0.1_f32 == 0.1`
+        // false; narrowing the operand to `f32` makes both match.
+        let parser_01 = Value::Float(0.1_f64);
+        let builder_01 = Value::Float(0.1_f32 as f64);
+        let parser_pi = Value::Float(2.71_f64);
+
+        // (field, op, operand, expected, desc)
+        let cases: Vec<(f32, Op, Value, bool, &str)> = vec![
+            // --- E5 core: equality across both construction paths ---
+            (
+                0.1,
+                Op::EQ,
+                parser_01.clone(),
+                true,
+                "0.1_f32 == parser 0.1 (f64)",
+            ),
+            (
+                0.1,
+                Op::EQ,
+                builder_01.clone(),
+                true,
+                "0.1_f32 == builder 0.1_f32",
+            ),
+            (
+                0.1,
+                Op::NE,
+                parser_01.clone(),
+                false,
+                "0.1_f32 != parser 0.1 is false",
+            ),
+            (
+                2.71,
+                Op::EQ,
+                parser_pi.clone(),
+                true,
+                "2.71_f32 == parser 2.71 (f64)",
+            ),
+            // --- ordering must agree with equality (no Equal-vs-Less split) ---
+            (
+                0.1,
+                Op::GT,
+                parser_01.clone(),
+                false,
+                "0.1_f32 > 0.1 is false",
+            ),
+            (
+                0.1,
+                Op::LT,
+                parser_01.clone(),
+                false,
+                "0.1_f32 < 0.1 is false",
+            ),
+            (
+                0.1,
+                Op::GTE,
+                parser_01.clone(),
+                true,
+                "0.1_f32 >= 0.1 is true",
+            ),
+            (
+                0.1,
+                Op::LTE,
+                parser_01.clone(),
+                true,
+                "0.1_f32 <= 0.1 is true",
+            ),
+            (
+                0.1,
+                Op::LT,
+                Value::Float(0.2),
+                true,
+                "0.1_f32 < 0.2 is true",
+            ),
+            (
+                0.2,
+                Op::GT,
+                parser_01.clone(),
+                true,
+                "0.2_f32 > 0.1 is true",
+            ),
+            // --- BETWEEN with inclusive float bounds (E5 reported false) ---
+            (
+                0.1,
+                Op::BETWEEN,
+                Value::from(vec![0.0_f64, 0.1]),
+                true,
+                "0.1_f32 BETWEEN [0.0, 0.1] (upper inclusive)",
+            ),
+            (
+                0.1,
+                Op::BETWEEN,
+                Value::from(vec![0.1_f64, 1.0]),
+                true,
+                "0.1_f32 BETWEEN [0.1, 1.0] (lower inclusive)",
+            ),
+            (
+                0.1,
+                Op::NOT_BETWEEN,
+                Value::from(vec![0.0_f64, 0.1]),
+                false,
+                "0.1_f32 NOT BETWEEN [0.0, 0.1] is false",
+            ),
+            (
+                0.05,
+                Op::BETWEEN,
+                Value::from(vec![0.1_f64, 1.0]),
+                false,
+                "0.05_f32 BETWEEN [0.1, 1.0] is false",
+            ),
+            // BETWEEN over integer bounds (bounds narrowed to f32).
+            (
+                3.0,
+                Op::BETWEEN,
+                Value::from(vec![1i64, 5]),
+                true,
+                "3.0_f32 BETWEEN int [1, 5]",
+            ),
+            (
+                3.0,
+                Op::BETWEEN,
+                Value::from(vec![1u64, 5]),
+                true,
+                "3.0_f32 BETWEEN uint [1, 5]",
+            ),
+            (
+                3.0,
+                Op::BETWEEN,
+                Value::Int(5),
+                false,
+                "BETWEEN with a non-array operand is inapplicable (false)",
+            ),
+            // --- cross-type scalar equality / ordering ---
+            (5.0, Op::EQ, Value::Int(5), true, "5.0_f32 == Int(5)"),
+            (5.0, Op::EQ, Value::Uint(5), true, "5.0_f32 == Uint(5)"),
+            (5.0, Op::GT, Value::Int(3), true, "5.0_f32 > Int(3)"),
+            (5.0, Op::LT, Value::Uint(10), true, "5.0_f32 < Uint(10)"),
+            (
+                5.0,
+                Op::EQ,
+                Value::String("5".into()),
+                true,
+                "5.0_f32 == \"5\" via string repr",
+            ),
+            (
+                5.0,
+                Op::EQ,
+                Value::String("abc".into()),
+                false,
+                "5.0_f32 == \"abc\" is false",
+            ),
+            // --- membership (ANY OF / ALL OF) in f32 precision ---
+            (
+                0.1,
+                Op::ANY_OF,
+                Value::from(vec![1.0_f64, 0.1, 9.0]),
+                true,
+                "0.1_f32 ANY OF [1.0, parser 0.1, 9.0]",
+            ),
+            (
+                5.0,
+                Op::ANY_OF,
+                Value::from(vec![1.0_f64, 2.0]),
+                false,
+                "5.0_f32 ANY OF [1.0, 2.0] is false",
+            ),
+            (
+                5.0,
+                Op::ALL_OF,
+                Value::from(vec![5.0_f64]),
+                true,
+                "5.0_f32 ALL OF [5.0]",
+            ),
+            // --- string operators on the stringified field ---
+            (
+                0.1,
+                Op::CONTAINS,
+                Value::String("0.1".into()),
+                true,
+                "0.1_f32 CONTAINS \"0.1\"",
+            ),
+            (
+                0.5,
+                Op::STARTS_WITH,
+                Value::String("0.".into()),
+                true,
+                "0.5_f32 STARTS WITH \"0.\"",
+            ),
+            (
+                1.5,
+                Op::ENDS_WITH,
+                Value::String(".5".into()),
+                true,
+                "1.5_f32 ENDS WITH \".5\"",
+            ),
+            // --- IEEE / NaN / signed-zero edge cases ---
+            (
+                f32::NAN,
+                Op::EQ,
+                Value::Float(5.0),
+                false,
+                "NaN field == 5.0 is false",
+            ),
+            (
+                f32::NAN,
+                Op::LTE,
+                Value::Float(5.0),
+                false,
+                "NaN field <= 5.0 is false",
+            ),
+            (
+                f32::NAN,
+                Op::NE,
+                Value::Float(5.0),
+                true,
+                "NaN field != 5.0 is true",
+            ),
+            (
+                5.0,
+                Op::EQ,
+                Value::Float(f64::NAN),
+                false,
+                "5.0 field == NaN operand is false",
+            ),
+            (
+                f32::NAN,
+                Op::EQ,
+                Value::Float(f64::NAN),
+                false,
+                "NaN == NaN is false",
+            ),
+            (
+                0.0,
+                Op::EQ,
+                Value::Float(-0.0),
+                true,
+                "0.0_f32 == -0.0 (IEEE)",
+            ),
+            (
+                f32::INFINITY,
+                Op::GT,
+                Value::Float(1e30),
+                true,
+                "+inf field > 1e30 is true",
+            ),
+            // --- type-mismatched operands yield false ---
+            (
+                5.0,
+                Op::EQ,
+                Value::Bool(true),
+                false,
+                "5.0_f32 == Bool(true) is false",
+            ),
+            (5.0, Op::EQ, Value::None, false, "5.0_f32 == None is false"),
+            (
+                5.0,
+                Op::GT,
+                Value::String("x".into()),
+                false,
+                "5.0_f32 > \"x\" is false (no ordering)",
+            ),
+        ];
+
+        for (field, op, operand, expected, desc) in cases {
+            assert_eq!(op.scalar_f32(field, &operand), expected, "Failed: {desc}");
+        }
+    }
+
+    #[test]
+    fn test_scalar_f32_field_eval_matches_builder_and_parser_operands() {
+        use crate::DnfField;
+
+        // End-to-end through `DnfField::evaluate`: the same `f32` field value
+        // compares equal to the operand produced by the builder (`From<&f32>`,
+        // which widens via `as f64`) and the operand produced by the parser
+        // (an exact `f64` decimal). Both must agree.
+        let cases: Vec<(f32, &str)> = vec![
+            (0.1, "0.1"),
+            (2.71, "2.71"),
+            (0.3, "0.3"),
+            (123.456, "123.456"),
+        ];
+
+        for (field, literal) in cases {
+            let builder_operand = Value::from(field); // From<f32>: widened via `as f64`
+            let parser_operand = Value::Float(literal.parse::<f64>().unwrap());
+
             assert!(
-                !case.scalar_float(nan, f),
-                "Failed: {nan} {case} {f} sould be false"
+                field.evaluate(&Op::EQ, &builder_operand),
+                "Failed: {field}_f32 == builder operand"
+            );
+            assert!(
+                field.evaluate(&Op::EQ, &parser_operand),
+                "Failed: {field}_f32 == parser operand {literal}"
+            );
+            assert!(
+                !field.evaluate(&Op::NE, &parser_operand),
+                "Failed: {field}_f32 != parser operand {literal} must be false"
             );
         }
-        // Test that regular float comparisons still work
-
-        assert!(
-            Op::EQ.scalar_float(5.0, &Value::Float(5.0)),
-            "5.0 == 5.0 should be true"
-        );
-        assert!(
-            Op::LT.scalar_float(3.0, &Value::Float(5.0)),
-            "3.0 < 5.0 should be true"
-        );
-        assert!(
-            Op::GT.scalar_float(5.0, &Value::Float(3.0)),
-            "5.0 > 3.0 should be true"
-        );
-        assert!(
-            Op::LTE.scalar_float(5.0, &Value::Float(5.0)),
-            "5.0 <= 5.0 should be true"
-        );
-        assert!(
-            Op::GTE.scalar_float(5.0, &Value::Float(5.0)),
-            "5.0 >= 5.0 should be true"
-        );
-
-        // Test NaN with other NaN (should also be false)
-        assert!(
-            !Op::EQ.scalar_float(nan, &Value::Float(f64::NAN)),
-            "NaN field == NaN value should be true"
-        );
-        assert!(
-            !Op::EQ.scalar_float(5.0, &Value::Float(f64::NAN)),
-            "5.0 field == NaN value should be true"
-        );
     }
 
     #[test]
@@ -2263,6 +2707,120 @@ mod tests {
     }
 
     #[test]
+    fn test_str_scalar_membership_compares_borrowed_strings() {
+        // `ANY OF` / `ALL OF` on a string scalar field compare the field
+        // against each `StringArray` element as a borrowed `&str`, so no
+        // throwaway `Value` is allocated. Exercise the scalar entry point
+        // directly (rather than via `evaluate`) to lock in exact, byte-wise
+        // matching.
+        let cafe = "café"; // multi-byte (`é` is 2 bytes) to catch byte/char mixups
+
+        // (field, op, operand, expected, desc)
+        let cases: Vec<(&str, Op, Value, bool, &str)> = vec![
+            // StringArray: exact membership.
+            (
+                cafe,
+                Op::ANY_OF,
+                Value::from(vec!["café", "tea"]),
+                true,
+                "ANY OF StringArray member",
+            ),
+            (
+                cafe,
+                Op::ANY_OF,
+                Value::from(vec!["cafe", "tea"]),
+                false,
+                "ANY OF StringArray non-member",
+            ),
+            (
+                cafe,
+                Op::ALL_OF,
+                Value::from(vec!["café"]),
+                true,
+                "ALL OF StringArray singleton member",
+            ),
+            (
+                cafe,
+                Op::ALL_OF,
+                Value::from(vec!["café", "tea"]),
+                false,
+                "ALL OF StringArray not all members",
+            ),
+            // Empty operand: `ANY OF` is false, `ALL OF` is vacuously true.
+            (
+                cafe,
+                Op::ANY_OF,
+                Value::from(Vec::<&str>::new()),
+                false,
+                "ANY OF empty array is false",
+            ),
+            (
+                cafe,
+                Op::ALL_OF,
+                Value::from(Vec::<&str>::new()),
+                true,
+                "ALL OF empty array is vacuously true",
+            ),
+            // StringSet fast path (O(1) `contains`).
+            (
+                cafe,
+                Op::ANY_OF,
+                Value::string_set(["café", "tea"]),
+                true,
+                "ANY OF StringSet member",
+            ),
+            (
+                cafe,
+                Op::ANY_OF,
+                Value::string_set(["cafe", "tea"]),
+                false,
+                "ANY OF StringSet non-member",
+            ),
+            (
+                cafe,
+                Op::ALL_OF,
+                Value::string_set(["café"]),
+                true,
+                "ALL OF StringSet singleton member",
+            ),
+            (
+                cafe,
+                Op::ALL_OF,
+                Value::string_set(["café", "tea"]),
+                false,
+                "ALL OF StringSet not all members",
+            ),
+            (
+                cafe,
+                Op::ALL_OF,
+                Value::string_set(Vec::<&str>::new()),
+                true,
+                "ALL OF empty set is vacuously true",
+            ),
+            // A non-string operand falls back to the generic membership path
+            // (cross-type: the string "5" matches the integer 5).
+            (
+                "5",
+                Op::ANY_OF,
+                Value::from(vec![3_i64, 5, 7]),
+                true,
+                "ANY OF cross-type member (IntArray)",
+            ),
+            (
+                "9",
+                Op::ANY_OF,
+                Value::from(vec![3_i64, 5, 7]),
+                false,
+                "ANY OF cross-type non-member (IntArray)",
+            ),
+        ];
+
+        for (field, op, operand, expected, desc) in cases {
+            assert_eq!(op.scalar_str(field, &operand), expected, "Failed: {desc}");
+        }
+    }
+
+    #[test]
     fn test_all_operators_smoke() {
         use crate::DnfField;
 
@@ -2443,49 +3001,273 @@ mod tests {
     }
 
     #[test]
-    fn test_none_value_string_operators() {
-        // Tests that demonstrate the fix:
-        // When a field is None (Value::None), CONTAINS/STARTS_WITH/ENDS_WITH
-        // should evaluate to false, not true.
+    fn test_between_range_resolution() {
+        // F3: a single resolver classifies an operand as `Inapplicable`,
+        // `Empty`, or `Bounds` in one pass, distinguishing "not a range" from
+        // "a real range that clamps to nothing". Lock in all three outcomes and
+        // the per-type conversions `BETWEEN` relies on.
 
-        use crate::field::DnfField;
+        // Inapplicable: not a numeric array, or fewer than two bounds.
+        for value in [
+            Value::Int(5),
+            Value::None,
+            Value::from(vec![1_i64]),
+            Value::from(Vec::<i64>::new()),
+            Value::from(vec!["a", "b"]),
+            Value::from(vec![true, false]),
+        ] {
+            assert!(matches!(
+                Op::between_range_i64(&value),
+                BetweenRange::Inapplicable
+            ));
+            assert!(matches!(
+                Op::between_range_u64(&value),
+                BetweenRange::Inapplicable
+            ));
+            assert!(matches!(
+                Op::between_range_f64(&value),
+                BetweenRange::Inapplicable
+            ));
+        }
 
-        let none_value = Value::None;
-        // TODO: rework into datadriven test
-        //
-        // These should all be false (unresolvable reference -> false)
-        assert!(!none_value.evaluate(&Op::CONTAINS, &Value::from("test")));
-        assert!(!none_value.evaluate(&Op::STARTS_WITH, &Value::from("test")));
-        assert!(!none_value.evaluate(&Op::ENDS_WITH, &Value::from("test")));
+        // Bounds: every numeric array resolves for every field type.
+        assert!(matches!(
+            Op::between_range_i64(&Value::from(vec![10_i64, 20])),
+            BetweenRange::Bounds(10, 20)
+        ));
+        assert!(matches!(
+            Op::between_range_f64(&Value::from(vec![10_i64, 20])),
+            BetweenRange::Bounds(min, max) if min == 10.0 && max == 20.0
+        ));
+        // A negative lower bound clamps to 0 on an unsigned field.
+        assert!(matches!(
+            Op::between_range_u64(&Value::from(vec![-5_i64, 10])),
+            BetweenRange::Bounds(0, 10)
+        ));
 
-        // Same test with inverted operators - they should also be false
-        assert!(!none_value.evaluate(&Op::NOT_CONTAINS, &Value::from("test")));
-        assert!(!none_value.evaluate(&Op::NOT_STARTS_WITH, &Value::from("test")));
-        assert!(!none_value.evaluate(&Op::NOT_ENDS_WITH, &Value::from("test")));
+        // Empty: a well-formed range that leaves nothing for the field type.
+        assert!(matches!(
+            Op::between_range_u64(&Value::from(vec![-10_i64, -5])),
+            BetweenRange::Empty
+        ));
+        assert!(matches!(
+            Op::between_range_u64(&Value::from(vec![-1.0_f64, -0.5])),
+            BetweenRange::Empty
+        ));
+        assert!(matches!(
+            Op::between_range_i64(&Value::from(vec![u64::MAX, u64::MAX])),
+            BetweenRange::Empty
+        ));
+
+        // Precision: i64 bounds stay exact (no f64 round-trip).
+        let big = i64::MAX;
+        assert!(matches!(
+            Op::between_range_i64(&Value::from(vec![big, big])),
+            BetweenRange::Bounds(min, max) if min == big && max == big
+        ));
+
+        // Behavior: an inapplicable operand is a hard `false` (inversion does
+        // not apply), while an empty range inverts.
+        let too_short = Value::from(vec![5_i64]);
+        assert!(!Op::BETWEEN.scalar_int(5, &too_short));
+        assert!(!Op::NOT_BETWEEN.scalar_int(5, &too_short));
+
+        let empty = Value::from(vec![-10_i64, -5]);
+        assert!(!Op::BETWEEN.scalar_uint(0, &empty));
+        assert!(Op::NOT_BETWEEN.scalar_uint(0, &empty));
     }
 
     #[test]
-    fn test_none_value_string_operators_comprehensive() {
-        // Comprehensive tests for None values with various string operators
+    fn test_between_float_bounds_round_and_nan() {
+        // E3: float bounds must ceil the lower bound and floor the upper
+        // bound when converting to an integer field (a plain `as i64` /
+        // `as u64` truncates toward zero, which wrongly matches values just
+        // below the min) and NaN bounds must be rejected, not silently
+        // treated as 0.
+        let int_field = |v: i64| Op::BETWEEN.scalar_int(v, &Value::from(vec![10.7_f64, 100.0]));
+        assert!(
+            !int_field(10),
+            "min 10.7 ceils to 11, so 10 is out of range"
+        );
+        assert!(int_field(11), "ceil(10.7) = 11 is in range");
+        assert!(int_field(100));
+
+        // A range whose ceil/floor leaves no integer in it is Empty.
+        let empty_range = Value::from(vec![10.2_f64, 10.5]);
+        assert!(!Op::BETWEEN.scalar_int(10, &empty_range));
+        assert!(Op::NOT_BETWEEN.scalar_int(10, &empty_range));
+
+        // NaN bounds are inapplicable (hard false, even for NOT BETWEEN).
+        let nan_min = Value::from(vec![f64::NAN, 100.0]);
+        assert!(
+            !Op::BETWEEN.scalar_int(10, &nan_min),
+            "NaN min must not match"
+        );
+        assert!(
+            !Op::NOT_BETWEEN.scalar_int(10, &nan_min),
+            "NaN min: NOT BETWEEN must stay false"
+        );
+        let nan_max = Value::from(vec![0.0, f64::NAN]);
+        assert!(
+            !Op::BETWEEN.scalar_int(10, &nan_max),
+            "NaN max must not match"
+        );
+
+        // Infinite bounds saturate: a +inf upper bound matches everything
+        // above the (finite) min; a +inf lower bound is Empty.
+        let inf_max = Value::from(vec![0.0, f64::INFINITY]);
+        assert!(Op::BETWEEN.scalar_int(10, &inf_max));
+        assert!(!Op::NOT_BETWEEN.scalar_int(10, &inf_max));
+        let inf_min = Value::from(vec![f64::INFINITY, f64::INFINITY]);
+        assert!(!Op::BETWEEN.scalar_int(10, &inf_min));
+        assert!(Op::NOT_BETWEEN.scalar_int(10, &inf_min));
+
+        // Floor the upper bound against a negative max.
+        let negative_max = Value::from(vec![-5.5, -0.5]);
+        assert!(
+            !Op::BETWEEN.scalar_int(0, &negative_max),
+            "floor(-0.5) = -1 excludes 0"
+        );
+        assert!(
+            Op::BETWEEN.scalar_int(-1, &negative_max),
+            "-1 is within [-5, -1]"
+        );
+
+        // A lower bound that leaves no i64 in range is Empty.
+        let too_big = Value::from(vec![1.85e19_f64, 1.85e19]);
+        assert!(!Op::BETWEEN.scalar_int(i64::MAX, &too_big));
+        assert!(Op::NOT_BETWEEN.scalar_int(i64::MAX, &too_big));
+
+        // Unsigned mirror: ceil(5.1) = 6, so 5 is out of range.
+        let uint_field = |v: u64| Op::BETWEEN.scalar_uint(v, &Value::from(vec![5.1_f64, 10.7]));
+        assert!(!uint_field(5), "ceil(5.1) = 6, so 5 is out of range");
+        assert!(uint_field(6));
+        assert!(uint_field(10), "floor(10.7) = 10 is in range");
+
+        // A negative lower bound clamps to 0; a range with a negative
+        // upper bound is Empty.
+        let clamped = Value::from(vec![-1.5, 0.5]);
+        assert!(Op::BETWEEN.scalar_uint(0, &clamped));
+        let all_negative = Value::from(vec![-1.5, -0.5]);
+        assert!(!Op::BETWEEN.scalar_uint(0, &all_negative));
+        assert!(Op::NOT_BETWEEN.scalar_uint(0, &all_negative));
+    }
+
+    #[test]
+    fn test_none_field_string_ops_return_false() {
+        // A `None` field (an unresolvable reference) never matches a string
+        // operator, for any operand type and for both plain and inverted ops.
         use crate::field::DnfField;
 
-        // TODO: rework into datadriven test
-        let none_value = Value::None;
-        let test_string = "test";
+        // (op, operand, desc) — all expected to evaluate to false.
+        let cases: Vec<(Op, Value, &str)> = vec![
+            (Op::CONTAINS, Value::from("test"), "CONTAINS string"),
+            (Op::STARTS_WITH, Value::from("test"), "STARTS_WITH string"),
+            (Op::ENDS_WITH, Value::from("test"), "ENDS_WITH string"),
+            (Op::NOT_CONTAINS, Value::from("test"), "NOT_CONTAINS string"),
+            (
+                Op::NOT_STARTS_WITH,
+                Value::from("test"),
+                "NOT_STARTS_WITH string",
+            ),
+            (
+                Op::NOT_ENDS_WITH,
+                Value::from("test"),
+                "NOT_ENDS_WITH string",
+            ),
+            (Op::CONTAINS, Value::from(42i64), "CONTAINS int"),
+            (Op::STARTS_WITH, Value::from(42i64), "STARTS_WITH int"),
+            (Op::ENDS_WITH, Value::from(42i64), "ENDS_WITH int"),
+            (Op::CONTAINS, Value::from(true), "CONTAINS bool"),
+            (Op::STARTS_WITH, Value::from(true), "STARTS_WITH bool"),
+            (Op::ENDS_WITH, Value::from(true), "ENDS_WITH bool"),
+        ];
 
-        // Test all string operators return false when field is None
-        assert!(!none_value.evaluate(&Op::CONTAINS, &Value::from(test_string)));
-        assert!(!none_value.evaluate(&Op::STARTS_WITH, &Value::from(test_string)));
-        assert!(!none_value.evaluate(&Op::ENDS_WITH, &Value::from(test_string)));
+        for (op, operand, desc) in cases {
+            assert!(!Value::None.evaluate(&op, &operand), "Failed: {desc}");
+        }
+    }
 
-        // Test with numeric values - should also return false
-        assert!(!none_value.evaluate(&Op::CONTAINS, &Value::from(42i64)));
-        assert!(!none_value.evaluate(&Op::STARTS_WITH, &Value::from(42i64)));
-        assert!(!none_value.evaluate(&Op::ENDS_WITH, &Value::from(42i64)));
+    #[test]
+    fn test_string_ops_none_operand() {
+        // F2: a `Value::None` *operand* (an unresolvable reference) never
+        // matches, because it renders as `""`. The guard is centralized in
+        // `Op::str_match`, shared by the string and numeric scalar paths.
+        let none = Value::None;
+        let none_cases: Vec<(bool, &str)> = [Op::CONTAINS, Op::STARTS_WITH, Op::ENDS_WITH]
+            .into_iter()
+            .flat_map(|op| {
+                [
+                    (op.scalar_str("hello", &none), "scalar_str vs None"),
+                    (op.scalar_int(12345, &none), "scalar_int vs None"),
+                    (op.scalar_uint(12345, &none), "scalar_uint vs None"),
+                    (op.scalar_float(12.5, &none), "scalar_float vs None"),
+                ]
+            })
+            .collect();
+        for (actual, desc) in none_cases {
+            assert!(!actual, "Failed: {desc}");
+        }
 
-        // Test with boolean values - should also return false
-        assert!(!none_value.evaluate(&Op::CONTAINS, &Value::from(true)));
-        assert!(!none_value.evaluate(&Op::STARTS_WITH, &Value::from(true)));
-        assert!(!none_value.evaluate(&Op::ENDS_WITH, &Value::from(true)));
+        // (actual, expected, desc) — inversion, empty-string operand, and
+        // normal operands (including numeric stringification).
+        let cases: Vec<(bool, bool, &str)> = vec![
+            // Inversion still applies to the (false) result, as before.
+            (
+                Op::NOT_CONTAINS.scalar_str("hello", &none),
+                true,
+                "NOT_CONTAINS vs None inverts to true",
+            ),
+            (
+                Op::NOT_STARTS_WITH.scalar_int(12345, &none),
+                true,
+                "NOT_STARTS_WITH vs None inverts to true",
+            ),
+            // The empty string is a real operand and matches every haystack.
+            (
+                Op::CONTAINS.scalar_str("hello", &Value::from("")),
+                true,
+                "CONTAINS empty string",
+            ),
+            (
+                Op::STARTS_WITH.scalar_str("hello", &Value::from("")),
+                true,
+                "STARTS_WITH empty string",
+            ),
+            (
+                Op::ENDS_WITH.scalar_str("hello", &Value::from("")),
+                true,
+                "ENDS_WITH empty string",
+            ),
+            // Normal operands still work, including numeric stringification.
+            (
+                Op::CONTAINS.scalar_int(12345, &Value::from("234")),
+                true,
+                "CONTAINS int substring",
+            ),
+            (
+                Op::CONTAINS.scalar_int(12345, &Value::from("999")),
+                false,
+                "CONTAINS int non-substring",
+            ),
+            (
+                Op::STARTS_WITH.scalar_int(12345, &Value::from("123")),
+                true,
+                "STARTS_WITH int prefix",
+            ),
+            (
+                Op::ENDS_WITH.scalar_int(12345, &Value::from("345")),
+                true,
+                "ENDS_WITH int suffix",
+            ),
+            (
+                Op::CONTAINS.scalar_str("hello world", &Value::from("lo wo")),
+                true,
+                "CONTAINS str substring",
+            ),
+        ];
+        for (actual, expected, desc) in cases {
+            assert_eq!(actual, expected, "Failed: {desc}");
+        }
     }
 }

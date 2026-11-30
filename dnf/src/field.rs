@@ -1,20 +1,18 @@
 //! Field evaluation trait for DNF queries.
 //!
-//! The [`DnfField`] trait provides a unified interface for evaluating
-//! struct fields against query operators and values. Blanket impls cover
-//! the standard primitive, string, collection, and map types; user types
-//! either implement the trait directly or are picked up automatically by
-//! the `derive(DnfEvaluable)` macro.
+//! The [`DnfField`] trait evaluates struct fields against query operators and
+//! values. Blanket impls cover the standard primitive, string, collection, and map
+//! types; user types implement it directly or via the `derive(DnfEvaluable)` macro.
 
 use crate::operator::Op;
-use crate::value::Value;
+use crate::value::{DnfValue, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Evaluates a struct field against a DNF operator and value.
 ///
-/// Implemented for the standard primitive, string, collection, option, and
-/// map types. To support a custom type, implement this trait by delegating
-/// to an existing impl that matches the underlying representation.
+/// Implemented for the standard primitive, string, collection, option, and map
+/// types. For a custom type, implement this trait by delegating to a matching
+/// existing impl.
 ///
 /// # Implementations
 ///
@@ -23,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// - String types: [`String`], [`str`], [`Box<str>`],
 ///   [`Cow<'_, str>`](std::borrow::Cow).
 /// - Collections: [`Vec<T>`] and [`HashSet<T>`](std::collections::HashSet)
-///   where `T: PartialEq<Value> + PartialOrd<Value>`.
+///   where `T` implements [`DnfValue`].
 /// - [`Option<T>`] where `T: DnfField`. `None` matches only against
 ///   [`Value::None`] with [`Op::EQ`]/[`Op::NE`]; all other operators on
 ///   `None` evaluate to `false`.
@@ -51,9 +49,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub trait DnfField {
     /// Evaluates this field against `op` and `value`.
     ///
-    /// Returns `true` if the field satisfies the predicate. Type
-    /// mismatches and operators that are not meaningful for the field's
-    /// type return `false` rather than producing an error.
+    /// Returns `true` if the field satisfies the predicate. Type mismatches and
+    /// operators that are not meaningful for the field's type return `false` rather
+    /// than erroring.
     ///
     /// # Examples
     ///
@@ -108,7 +106,10 @@ macro_rules! impl_dnf_field_numeric {
 
 impl_dnf_field_numeric!(scalar_int as i64 => i8, i16, i32, i64, isize);
 impl_dnf_field_numeric!(scalar_uint as u64 => u8, u16, u32, u64, usize);
-impl_dnf_field_numeric!(scalar_float as f64 => f32, f64);
+impl_dnf_field_numeric!(scalar_float as f64 => f64);
+// Keep `f32` precision instead of widening to `f64`, so an `f32` field matches an
+// operand parsed as `f64` (e.g. `0.1`). `as f32` is the identity cast here.
+impl_dnf_field_numeric!(scalar_f32 as f32 => f32);
 
 impl DnfField for bool {
     #[inline]
@@ -145,7 +146,7 @@ impl DnfField for Value {
 
 impl<T> DnfField for Vec<T>
 where
-    T: PartialEq<Value> + PartialOrd<Value>,
+    T: DnfValue,
 {
     #[inline]
     fn evaluate(&self, op: &Op, value: &Value) -> bool {
@@ -157,7 +158,7 @@ where
 
 impl<T> DnfField for HashSet<T>
 where
-    T: PartialEq<Value> + PartialOrd<Value> + Eq + std::hash::Hash,
+    T: DnfValue + Eq + std::hash::Hash,
 {
     #[inline]
     fn evaluate(&self, op: &Op, value: &Value) -> bool {
@@ -187,7 +188,7 @@ macro_rules! impl_dnf_field_map {
         $(
             impl<V> DnfField for $map_type<String, V>
             where
-                V: DnfField + PartialEq<Value> + PartialOrd<Value>,
+                V: DnfField + DnfValue,
             {
                 #[inline]
                 fn evaluate(&self, op: &Op, value: &Value) -> bool {
@@ -216,20 +217,44 @@ mod tests {
     #[test]
     fn test_null_is_not_empty_string() {
         let empty = String::new();
-        assert!(!empty.evaluate(&Op::EQ, &Value::None));
-        assert!(empty.evaluate(&Op::NE, &Value::None));
-
         let some_empty = Some(String::new());
-        assert!(!some_empty.evaluate(&Op::EQ, &Value::None));
-        assert!(some_empty.evaluate(&Op::NE, &Value::None));
-
         let none: Option<String> = None;
-        assert!(none.evaluate(&Op::EQ, &Value::None));
-        assert!(!none.evaluate(&Op::NE, &Value::None));
 
-        assert!(some_empty.evaluate(&Op::EQ, &Value::from("")));
-        assert!("" != Value::None);
-        assert!(Value::None != "".into());
+        // (actual, expected, desc) — field types differ, so the `evaluate`
+        // result is computed at the call site.
+        let cases: Vec<(bool, bool, &str)> = vec![
+            (
+                empty.evaluate(&Op::EQ, &Value::None),
+                false,
+                "String empty EQ null",
+            ),
+            (
+                empty.evaluate(&Op::NE, &Value::None),
+                true,
+                "String empty NE null",
+            ),
+            (
+                some_empty.evaluate(&Op::EQ, &Value::None),
+                false,
+                "Some(empty) EQ null",
+            ),
+            (
+                some_empty.evaluate(&Op::NE, &Value::None),
+                true,
+                "Some(empty) NE null",
+            ),
+            (none.evaluate(&Op::EQ, &Value::None), true, "None EQ null"),
+            (none.evaluate(&Op::NE, &Value::None), false, "None NE null"),
+            (
+                some_empty.evaluate(&Op::EQ, &Value::from("")),
+                true,
+                "Some(empty) EQ empty string",
+            ),
+        ];
+
+        for (actual, expected, desc) in cases {
+            assert_eq!(actual, expected, "Failed: {desc}");
+        }
     }
 
     /// Verifies `Option<T>` evaluation semantics: for `None`, only `EQ`

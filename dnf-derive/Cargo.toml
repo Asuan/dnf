@@ -7,7 +7,6 @@ license.workspace = true
 rust-version = "1.80"
 description = "Derive macro for dnf crate - generates DnfEvaluable trait implementations"
 repository = "https://github.com/Asuan/dnf"
-homepage = "https://github.com/Asuan/dnf"
 documentation = "https://docs.rs/dnf-derive"
 readme = "../README.md"
 keywords = ["dnf", "query", "derive"]

@@ -1,7 +1,7 @@
 use dnf::{DnfEvaluable, DnfQuery, Op, Value};
 use std::collections::HashSet;
 
-// Test helper for single field conditions
+/// Single field condition test helper
 fn test_field_condition<T: DnfEvaluable>(data: &T, field: &str, op: Op, value: Value) -> bool {
     let query = DnfQuery::builder()
         .or(|c| c.and(field.to_string(), op, value))
@@ -26,7 +26,6 @@ fn test_derive_basic_fields() {
         score: 95.5,
     };
 
-    // Test all basic fields with data-driven approach
     let test_cases = vec![
         ("age", Op::GT, Value::from(18), true),
         ("name", Op::EQ, Value::from("Alice"), true),
@@ -53,19 +52,31 @@ fn test_derive_string_operations() {
         score: 95.5,
     };
 
-    // Test string operations
-    assert!(test_field_condition(
-        &user,
-        "name",
-        Op::CONTAINS,
-        Value::from("Johnson")
-    ));
-    assert!(test_field_condition(
-        &user,
-        "name",
-        Op::STARTS_WITH,
-        Value::from("Alice")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "name",
+            Op::CONTAINS,
+            Value::from("Johnson"),
+            true,
+            "name contains 'Johnson'",
+        ),
+        (
+            "name",
+            Op::STARTS_WITH,
+            Value::from("Alice"),
+            true,
+            "name starts with 'Alice'",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&user, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -77,15 +88,12 @@ fn test_derive_complex_query() {
         score: 95.5,
     };
 
-    // Query: (age > 18 AND active = true) OR (score >= 90)
     let query = DnfQuery::builder()
-        // First conjunction: age > 18 AND active = true (will fail)
         .or(|c| c.and("age", Op::GT, 18).and("active", Op::EQ, true))
-        // Second conjunction: score >= 90 (will pass)
         .or(|c| c.and("score", Op::GTE, 90.0))
         .build();
 
-    assert!(query.evaluate(&user)); // Should pass because second conjunction matches
+    assert!(query.evaluate(&user));
 }
 
 #[derive(DnfEvaluable)]
@@ -111,21 +119,31 @@ fn test_derive_rename_attribute() {
         price: 99.99,
     };
 
-    // Test renamed field
-    assert!(test_field_condition(
-        &product,
-        "product_id",
-        Op::EQ,
-        Value::from(12345_u64)
-    ));
-
-    // Test that original name doesn't work
-    assert!(!test_field_condition(
-        &product,
-        "id",
-        Op::EQ,
-        Value::from(12345_u64)
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "product_id",
+            Op::EQ,
+            Value::from(12345_u64),
+            true,
+            "renamed field is accessible",
+        ),
+        (
+            "id",
+            Op::EQ,
+            Value::from(12345_u64),
+            false,
+            "original name is not accessible",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&product, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -137,13 +155,66 @@ fn test_derive_skip_attribute() {
         price: 99.99,
     };
 
-    // Test that skipped field is not accessible
+    // Skipped field not accessible
     assert!(!test_field_condition(
         &product,
         "internal_code",
         Op::EQ,
         Value::from("INTERNAL-123")
     ));
+}
+
+#[derive(DnfEvaluable)]
+struct AttributeOrdering {
+    // `skip` after a `key = value` entry must still be honored.
+    #[dnf(rename = "secret_name", skip)]
+    #[allow(dead_code)]
+    secret: String,
+
+    // `rename` after a `key = value` entry must still be applied.
+    #[dnf(iter = "iter", rename = "labels")]
+    tags: Vec<String>,
+}
+
+#[test]
+fn test_derive_attributes_after_value_entries() {
+    let data = AttributeOrdering {
+        secret: "hidden".to_string(),
+        tags: vec!["a".to_string()],
+    };
+
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "secret_name",
+            Op::EQ,
+            Value::from("hidden"),
+            false,
+            "skip is honored after rename",
+        ),
+        (
+            "labels",
+            Op::EQ,
+            Value::from("a"),
+            true,
+            "rename is applied after iter",
+        ),
+        (
+            "tags",
+            Op::EQ,
+            Value::from("a"),
+            false,
+            "original field name is not accessible",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&data, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[derive(DnfEvaluable)]
@@ -157,7 +228,6 @@ struct OptionalFields {
 
 #[test]
 fn test_derive_option_fields() {
-    // Test with Some values
     let user1 = OptionalFields {
         name: "Alice".to_string(),
         age: Some(25),
@@ -166,9 +236,6 @@ fn test_derive_option_fields() {
         verified: Some(true),
     };
 
-    assert!(test_field_condition(&user1, "age", Op::GT, Value::from(18)));
-
-    // Test with None values
     let user2 = OptionalFields {
         name: "Bob".to_string(),
         age: None,
@@ -177,7 +244,33 @@ fn test_derive_option_fields() {
         verified: None,
     };
 
-    assert!(test_field_condition(&user2, "age", Op::EQ, Value::None));
+    let cases = vec![
+        // (data, field, op, value, expected, description)
+        (
+            &user1,
+            "age",
+            Op::GT,
+            Value::from(18),
+            true,
+            "Some age greater than threshold",
+        ),
+        (
+            &user2,
+            "age",
+            Op::EQ,
+            Value::None,
+            true,
+            "None age equals Value::None",
+        ),
+    ];
+    for (data, field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(data, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[derive(DnfEvaluable)]
@@ -209,25 +302,38 @@ fn test_derive_all_numeric_types() {
         f64_field: 2.118,
     };
 
-    // Test various numeric types
-    assert!(test_field_condition(
-        &data,
-        "u32_field",
-        Op::EQ,
-        Value::from(1000_u32)
-    ));
-    assert!(test_field_condition(
-        &data,
-        "i32_field",
-        Op::LT,
-        Value::from(0)
-    ));
-    assert!(test_field_condition(
-        &data,
-        "f64_field",
-        Op::GT,
-        Value::from(2.0)
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "u32_field",
+            Op::EQ,
+            Value::from(1000_u32),
+            true,
+            "u32 equality",
+        ),
+        (
+            "i32_field",
+            Op::LT,
+            Value::from(0),
+            true,
+            "negative i32 less than zero",
+        ),
+        (
+            "f64_field",
+            Op::GT,
+            Value::from(2.0),
+            true,
+            "f64 greater than threshold",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&data, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -236,19 +342,19 @@ fn test_fields_method() {
     let fields: Vec<_> = User::fields().collect();
     assert_eq!(fields.len(), 4);
 
-    // Check field names
+    // Field names test
     let field_names: Vec<&str> = fields.iter().map(|f| f.name()).collect();
     let expected_fields = [
-        ("age", true, "age field present"),
-        ("name", true, "name field present"),
-        ("active", true, "active field present"),
-        ("score", true, "score field present"),
+        ("age", true, "age present"),
+        ("name", true, "name present"),
+        ("active", true, "active present"),
+        ("score", true, "score present"),
     ];
     for (field, present, desc) in expected_fields {
         assert_eq!(field_names.contains(&field), present, "User: {}", desc);
     }
 
-    // Check field types
+    // Field types test
     let age_field = fields.iter().find(|f| f.name() == "age").unwrap();
     assert_eq!(age_field.field_type(), "u32");
 
@@ -260,16 +366,16 @@ fn test_fields_method() {
 fn test_fields_with_attributes() {
     let fields: Vec<_> = Product::fields().collect();
 
-    // Should have 3 fields (product_id, name, price - internal_code is skipped)
+    // Fields count (internal_code is skipped)
     assert_eq!(fields.len(), 3);
 
-    // Check that renamed field uses new name
+    // Field names test
     let field_names: Vec<&str> = fields.iter().map(|f| f.name()).collect();
     let expected_fields = [
-        ("product_id", true, "renamed field uses new name"),
-        ("name", true, "name field present"),
-        ("price", true, "price field present"),
-        ("id", false, "original pre-rename name absent"),
+        ("product_id", true, "renamed field accessible"),
+        ("name", true, "name present"),
+        ("price", true, "price present"),
+        ("id", false, "original name absent"),
         ("internal_code", false, "skipped field absent"),
     ];
     for (field, present, desc) in expected_fields {
@@ -277,7 +383,7 @@ fn test_fields_with_attributes() {
     }
 }
 
-// ==================== Nested Field Support Tests ====================
+// ==================== Nested Fields ====================
 
 #[derive(DnfEvaluable, Debug)]
 struct PersonName {
@@ -317,7 +423,7 @@ fn test_nested_field_operations() {
         age: 30,
     };
 
-    // Person without phone (None)
+    // None phone test
     let person_no_phone = Person {
         id: 2,
         name: PersonName {
@@ -331,9 +437,7 @@ fn test_nested_field_operations() {
         age: 25,
     };
 
-    // Data-driven test cases: (person, field, operator, value, expected, description)
     let test_cases: Vec<(&Person, &str, Op, Value, bool, &str)> = vec![
-        // Direct field access
         (
             &person_with_phone,
             "age",
@@ -342,7 +446,6 @@ fn test_nested_field_operations() {
             true,
             "age equals 30",
         ),
-        // Nested field access: name.first, name.last
         (
             &person_with_phone,
             "name.first",
@@ -359,7 +462,6 @@ fn test_nested_field_operations() {
             true,
             "name.last equals Doe",
         ),
-        // Nested field access: contact.email
         (
             &person_with_phone,
             "contact.email",
@@ -368,7 +470,6 @@ fn test_nested_field_operations() {
             true,
             "contact.email contains example.com",
         ),
-        // Nested field with Option Some
         (
             &person_with_phone,
             "contact.phone",
@@ -377,7 +478,6 @@ fn test_nested_field_operations() {
             true,
             "contact.phone equals Some value",
         ),
-        // Nested field with Option None
         (
             &person_no_phone,
             "contact.phone",
@@ -386,7 +486,6 @@ fn test_nested_field_operations() {
             true,
             "contact.phone equals None",
         ),
-        // String operations on nested fields
         (
             &person_no_phone,
             "name.first",
@@ -414,7 +513,6 @@ fn test_nested_field_operations() {
         );
     }
 
-    // Complex query: (age > 30 AND name.first == "Bob") OR contact.email CONTAINS "work"
     let person_bob = Person {
         id: 42,
         name: PersonName {
@@ -433,13 +531,10 @@ fn test_nested_field_operations() {
         .or(|c| c.and("contact.email", Op::CONTAINS, "work"))
         .build();
 
-    assert!(
-        query.evaluate(&person_bob),
-        "Complex DNF query should match"
-    );
+    assert!(query.evaluate(&person_bob));
 }
 
-// ==================== Corner Case Tests ====================
+// ==================== Corner Cases ====================
 
 #[derive(DnfEvaluable, Debug)]
 struct NestedOptional {
@@ -464,15 +559,6 @@ fn test_nested_with_none_values() {
         },
     };
 
-    // Test nested None equality
-    assert!(test_field_condition(
-        &item,
-        "details.name",
-        Op::EQ,
-        Value::None
-    ));
-
-    // Test nested None with Some value
     let item_with_value = NestedOptional {
         id: 2,
         details: OptionalDetails {
@@ -481,12 +567,33 @@ fn test_nested_with_none_values() {
         },
     };
 
-    assert!(test_field_condition(
-        &item_with_value,
-        "details.name",
-        Op::NE,
-        Value::None
-    ));
+    let cases = vec![
+        // (data, field, op, value, expected, description)
+        (
+            &item,
+            "details.name",
+            Op::EQ,
+            Value::None,
+            true,
+            "nested None equals Value::None",
+        ),
+        (
+            &item_with_value,
+            "details.name",
+            Op::NE,
+            Value::None,
+            true,
+            "nested Some is not equal to Value::None",
+        ),
+    ];
+    for (data, field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(data, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[derive(DnfEvaluable, Debug)]
@@ -524,21 +631,31 @@ fn test_deeply_nested_fields() {
         },
     };
 
-    // Access deeply nested field
-    assert!(test_field_condition(
-        &item,
-        "level1.level2.level3.value",
-        Op::EQ,
-        Value::from("deep")
-    ));
-
-    // String operations on deeply nested field
-    assert!(test_field_condition(
-        &item,
-        "level1.level2.level3.value",
-        Op::STARTS_WITH,
-        Value::from("dee")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "level1.level2.level3.value",
+            Op::EQ,
+            Value::from("deep"),
+            true,
+            "deeply nested equality",
+        ),
+        (
+            "level1.level2.level3.value",
+            Op::STARTS_WITH,
+            Value::from("dee"),
+            true,
+            "deeply nested starts-with",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&item, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[derive(DnfEvaluable, Debug)]
@@ -554,24 +671,38 @@ fn test_empty_string_fields() {
         description: "has content".to_string(),
     };
 
-    // Empty string equality
-    assert!(test_field_condition(&item, "name", Op::EQ, Value::from("")));
-
-    // Empty string not equals non-empty
-    assert!(test_field_condition(
-        &item,
-        "name",
-        Op::NE,
-        Value::from("something")
-    ));
-
-    // Contains empty string (should match anything)
-    assert!(test_field_condition(
-        &item,
-        "description",
-        Op::CONTAINS,
-        Value::from("")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "name",
+            Op::EQ,
+            Value::from(""),
+            true,
+            "empty string equals empty",
+        ),
+        (
+            "name",
+            Op::NE,
+            Value::from("something"),
+            true,
+            "empty string not equal to non-empty",
+        ),
+        (
+            "description",
+            Op::CONTAINS,
+            Value::from(""),
+            true,
+            "contains empty string matches anything",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&item, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[derive(DnfEvaluable, Debug)]
@@ -589,29 +720,32 @@ fn test_zero_value_fields() {
         float_val: 0.0,
     };
 
-    // Zero equality
-    assert!(test_field_condition(
-        &item,
-        "int_val",
-        Op::EQ,
-        Value::Int(0)
-    ));
-
-    // Zero comparisons
-    assert!(test_field_condition(
-        &item,
-        "uint_val",
-        Op::GTE,
-        Value::Uint(0)
-    ));
-
-    // Zero float
-    assert!(test_field_condition(
-        &item,
-        "float_val",
-        Op::EQ,
-        Value::Float(0.0)
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        ("int_val", Op::EQ, Value::Int(0), true, "zero i64 equality"),
+        (
+            "uint_val",
+            Op::GTE,
+            Value::Uint(0),
+            true,
+            "zero u64 greater-or-equal",
+        ),
+        (
+            "float_val",
+            Op::EQ,
+            Value::Float(0.0),
+            true,
+            "zero f64 equality",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&item, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -629,21 +763,31 @@ fn test_unknown_nested_field() {
         age: 30,
     };
 
-    // Unknown nested field should return false
-    assert!(!test_field_condition(
-        &person,
-        "name.middle",
-        Op::EQ,
-        Value::from("X")
-    ));
-
-    // Unknown top-level prefix should return false
-    assert!(!test_field_condition(
-        &person,
-        "unknown.field",
-        Op::EQ,
-        Value::from("value")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "name.middle",
+            Op::EQ,
+            Value::from("X"),
+            false,
+            "unknown nested field returns false",
+        ),
+        (
+            "unknown.field",
+            Op::EQ,
+            Value::from("value"),
+            false,
+            "unknown top-level prefix returns false",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&person, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[derive(DnfEvaluable, Debug)]
@@ -659,32 +803,41 @@ fn test_unicode_and_special_chars() {
         with_newlines: "line1\nline2\ttab".to_string(),
     };
 
-    // Unicode contains
-    assert!(test_field_condition(
-        &item,
-        "unicode_name",
-        Op::CONTAINS,
-        Value::from("日本語")
-    ));
-
-    // Emoji
-    assert!(test_field_condition(
-        &item,
-        "unicode_name",
-        Op::CONTAINS,
-        Value::from("🎉")
-    ));
-
-    // Newline
-    assert!(test_field_condition(
-        &item,
-        "with_newlines",
-        Op::CONTAINS,
-        Value::from("\n")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "unicode_name",
+            Op::CONTAINS,
+            Value::from("日本語"),
+            true,
+            "contains unicode text",
+        ),
+        (
+            "unicode_name",
+            Op::CONTAINS,
+            Value::from("🎉"),
+            true,
+            "contains emoji",
+        ),
+        (
+            "with_newlines",
+            Op::CONTAINS,
+            Value::from("\n"),
+            true,
+            "contains newline",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&item, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
-// ==================== Vec Field Support Tests ====================
+// ==================== Vec Fields ====================
 
 #[derive(DnfEvaluable, Debug)]
 struct UserWithTags {
@@ -711,7 +864,7 @@ fn test_vec_field_operations() {
         flags: vec![true, false, true],
     };
 
-    // Data-driven test cases: (field, operator, value, expected, description)
+    // Data-driven test cases
     let test_cases: Vec<(&str, Op, Value, bool, &str)> = vec![
         // Vec<String> CONTAINS
         (
@@ -822,28 +975,35 @@ fn test_vec_all_of_operator() {
         flags: vec![],
     };
 
-    // ALL OF - all specified tags must be present
-    assert!(test_field_condition(
-        &user,
-        "tags",
-        Op::ALL_OF,
-        Value::from(vec!["rust", "web"])
-    ));
-
-    assert!(test_field_condition(
-        &user,
-        "tags",
-        Op::ALL_OF,
-        Value::from(vec!["backend", "api"])
-    ));
-
-    // Missing one tag - should fail
-    assert!(!test_field_condition(
-        &user,
-        "tags",
-        Op::ALL_OF,
-        Value::from(vec!["rust", "python"])
-    ));
+    let cases = vec![
+        // (op, value, expected, description)
+        (
+            Op::ALL_OF,
+            Value::from(vec!["rust", "web"]),
+            true,
+            "all specified tags present",
+        ),
+        (
+            Op::ALL_OF,
+            Value::from(vec!["backend", "api"]),
+            true,
+            "second pair of tags present",
+        ),
+        (
+            Op::ALL_OF,
+            Value::from(vec!["rust", "python"]),
+            false,
+            "missing one tag fails",
+        ),
+    ];
+    for (op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&user, "tags", op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -857,36 +1017,45 @@ fn test_vec_any_of_operator() {
         flags: vec![],
     };
 
-    // ANY OF - at least one tag must match
-    assert!(test_field_condition(
-        &user,
-        "tags",
-        Op::ANY_OF,
-        Value::from(vec!["rust", "python", "java"])
-    ));
-
-    assert!(test_field_condition(
-        &user,
-        "tags",
-        Op::ANY_OF,
-        Value::from(vec!["go", "c++"])
-    ));
-
-    // No matching tags
-    assert!(!test_field_condition(
-        &user,
-        "tags",
-        Op::ANY_OF,
-        Value::from(vec!["python", "java", "c++"])
-    ));
-
-    // Test ANY OF with numbers (IN operator behavior)
-    assert!(test_field_condition(
-        &user,
-        "scores",
-        Op::ANY_OF,
-        Value::from(vec![70, 80, 100])
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "tags",
+            Op::ANY_OF,
+            Value::from(vec!["rust", "python", "java"]),
+            true,
+            "at least one tag matches",
+        ),
+        (
+            "tags",
+            Op::ANY_OF,
+            Value::from(vec!["go", "c++"]),
+            true,
+            "another tag matches",
+        ),
+        (
+            "tags",
+            Op::ANY_OF,
+            Value::from(vec!["python", "java", "c++"]),
+            false,
+            "no tag matches",
+        ),
+        (
+            "scores",
+            Op::ANY_OF,
+            Value::from(vec![70, 80, 100]),
+            true,
+            "numeric membership",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&user, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -900,62 +1069,71 @@ fn test_vec_empty() {
         flags: vec![],
     };
 
-    // Empty vec should not contain anything
-    assert!(!test_field_condition(
-        &user,
-        "tags",
-        Op::CONTAINS,
-        Value::from("rust")
-    ));
-
-    // Empty vec ALL OF empty is true
-    assert!(test_field_condition(
-        &user,
-        "tags",
-        Op::ALL_OF,
-        Value::from(vec![""; 0])
-    ));
-
-    // Empty vec ANY OF anything is false
-    assert!(!test_field_condition(
-        &user,
-        "tags",
-        Op::ANY_OF,
-        Value::from(vec!["rust"])
-    ));
+    let cases = vec![
+        // (op, value, expected, description)
+        (
+            Op::CONTAINS,
+            Value::from("rust"),
+            false,
+            "empty vec does not contain anything",
+        ),
+        (
+            Op::ALL_OF,
+            Value::from(vec![""; 0]),
+            true,
+            "ALL_OF empty is true",
+        ),
+        (
+            Op::ANY_OF,
+            Value::from(vec!["rust"]),
+            false,
+            "ANY_OF anything on empty is false",
+        ),
+    ];
+    for (op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&user, "tags", op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
 fn test_vec_zero_copy_evaluation() {
-    // This test verifies that Vec fields work without cloning
     let tags = vec!["a".to_string(), "b".to_string(), "c".to_string()];
 
+    // The fixture is moved in untransformed; evaluation must not require a clone.
     let user = UserWithTags {
         id: 1,
         name: "Test".to_string(),
-        tags: tags.clone(),
+        tags,
         scores: vec![],
         ratings: vec![],
         flags: vec![],
     };
 
-    // Evaluate multiple queries - should not require cloning the original vec
-    assert!(test_field_condition(
-        &user,
-        "tags",
-        Op::CONTAINS,
-        Value::from("a")
-    ));
+    let cases = vec![
+        // (value, expected, description)
+        (Value::from("a"), true, "contains 'a'"),
+        (Value::from("b"), true, "contains 'b'"),
+    ];
+    for (value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&user, "tags", Op::CONTAINS, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 
-    assert!(test_field_condition(
-        &user,
-        "tags",
-        Op::CONTAINS,
-        Value::from("b")
-    ));
-
-    // Original tags should still be usable
-    assert_eq!(tags.len(), 3);
+    // The evaluated fixture is unchanged.
+    assert_eq!(user.tags.len(), 3);
+    assert_eq!(
+        user.tags,
+        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+    );
 }
 
 #[derive(DnfEvaluable, Debug)]
@@ -974,43 +1152,58 @@ fn test_optional_vec_field() {
         scores: Some(vec![90, 95, 100]),
     };
 
-    assert!(test_field_condition(
-        &data,
-        "tags",
-        Op::CONTAINS,
-        Value::from("rust")
-    ));
-
-    assert!(test_field_condition(
-        &data,
-        "scores",
-        Op::CONTAINS,
-        Value::Int(95)
-    ));
-
-    // Test with None
     let data_none = DataWithOptionalVec {
         id: 2,
         tags: None,
         scores: None,
     };
 
-    assert!(test_field_condition(
-        &data_none,
-        "tags",
-        Op::EQ,
-        Value::None
-    ));
-
-    assert!(test_field_condition(
-        &data_none,
-        "scores",
-        Op::EQ,
-        Value::None
-    ));
+    let cases = vec![
+        // (data, field, op, value, expected, description)
+        (
+            &data,
+            "tags",
+            Op::CONTAINS,
+            Value::from("rust"),
+            true,
+            "Some vec contains",
+        ),
+        (
+            &data,
+            "scores",
+            Op::CONTAINS,
+            Value::Int(95),
+            true,
+            "Some numeric vec contains",
+        ),
+        (
+            &data_none,
+            "tags",
+            Op::EQ,
+            Value::None,
+            true,
+            "None tags equals Value::None",
+        ),
+        (
+            &data_none,
+            "scores",
+            Op::EQ,
+            Value::None,
+            true,
+            "None scores equals Value::None",
+        ),
+    ];
+    for (data, field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(data, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
-// ==================== HashSet Field Support Tests ====================
+// ==================== HashSet Fields ====================
 
 #[derive(DnfEvaluable, Debug)]
 struct UserWithHashSets {
@@ -1045,7 +1238,7 @@ fn test_hashset_field_operations() {
         flags,
     };
 
-    // Data-driven test cases: (field, operator, value, expected, description)
+    // Data-driven test cases
     let test_cases: Vec<(&str, Op, Value, bool, &str)> = vec![
         // HashSet<String> CONTAINS
         (
@@ -1126,21 +1319,27 @@ fn test_hashset_all_of_operator() {
         flags: HashSet::new(),
     };
 
-    // ALL OF - all specified tags must be present
-    assert!(test_field_condition(
-        &user,
-        "tags",
-        Op::ALL_OF,
-        Value::from(vec!["rust", "web"])
-    ));
-
-    // Missing one tag
-    assert!(!test_field_condition(
-        &user,
-        "tags",
-        Op::ALL_OF,
-        Value::from(vec!["rust", "python"])
-    ));
+    let cases = vec![
+        // (value, expected, description)
+        (
+            Value::from(vec!["rust", "web"]),
+            true,
+            "all specified tags present",
+        ),
+        (
+            Value::from(vec!["rust", "python"]),
+            false,
+            "missing one tag fails",
+        ),
+    ];
+    for (value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&user, "tags", Op::ALL_OF, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -1157,20 +1356,27 @@ fn test_hashset_any_of_operator() {
         flags: HashSet::new(),
     };
 
-    // ANY OF - at least one tag must match
-    assert!(test_field_condition(
-        &user,
-        "tags",
-        Op::ANY_OF,
-        Value::from(vec!["rust", "python", "java"])
-    ));
-
-    assert!(!test_field_condition(
-        &user,
-        "tags",
-        Op::ANY_OF,
-        Value::from(vec!["python", "java", "c++"])
-    ));
+    let cases = vec![
+        // (value, expected, description)
+        (
+            Value::from(vec!["rust", "python", "java"]),
+            true,
+            "at least one tag matches",
+        ),
+        (
+            Value::from(vec!["python", "java", "c++"]),
+            false,
+            "no tag matches",
+        ),
+    ];
+    for (value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&user, "tags", Op::ANY_OF, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -1183,7 +1389,7 @@ fn test_hashset_empty() {
         flags: HashSet::new(),
     };
 
-    // Empty hashset should not contain anything
+    // Empty hashset does not contain anything
     assert!(!test_field_condition(
         &user,
         "tags",
@@ -1193,30 +1399,44 @@ fn test_hashset_empty() {
 }
 
 #[test]
-fn test_hashset_deduplication() {
-    // HashSet automatically deduplicates
-    let mut user_ids = HashSet::new();
-    user_ids.insert(1);
-    user_ids.insert(2);
-    user_ids.insert(2); // Duplicate - will be ignored
-    user_ids.insert(3);
-
-    assert_eq!(user_ids.len(), 3); // Only 3 unique values
-
+fn test_hashset_membership_operators() {
     let user = UserWithHashSets {
         id: 1,
         name: "Grace".to_string(),
         tags: HashSet::new(),
-        user_ids,
+        user_ids: HashSet::from([1, 2, 3]),
         flags: HashSet::new(),
     };
 
-    assert!(test_field_condition(
-        &user,
-        "user_ids",
-        Op::CONTAINS,
-        Value::Int(2)
-    ));
+    let cases = vec![
+        // (op, value, expected, description)
+        (
+            Op::CONTAINS,
+            Value::Int(2),
+            true,
+            "contains a present member",
+        ),
+        (
+            Op::ALL_OF,
+            Value::from(vec![1, 2]),
+            true,
+            "all requested members present",
+        ),
+        (
+            Op::ANY_OF,
+            Value::from(vec![3, 99]),
+            true,
+            "at least one requested member present",
+        ),
+    ];
+    for (op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&user, "user_ids", op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[derive(DnfEvaluable, Debug)]
@@ -1236,25 +1456,36 @@ fn test_optional_hashset_field() {
         tags: Some(tags),
     };
 
-    assert!(test_field_condition(
-        &data,
-        "tags",
-        Op::CONTAINS,
-        Value::from("rust")
-    ));
-
-    // Test with None
     let data_none = DataWithOptionalHashSet { id: 2, tags: None };
 
-    assert!(test_field_condition(
-        &data_none,
-        "tags",
-        Op::EQ,
-        Value::None
-    ));
+    let cases = vec![
+        // (data, op, value, expected, description)
+        (
+            &data,
+            Op::CONTAINS,
+            Value::from("rust"),
+            true,
+            "Some hashset contains",
+        ),
+        (
+            &data_none,
+            Op::EQ,
+            Value::None,
+            true,
+            "None hashset equals Value::None",
+        ),
+    ];
+    for (data, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(data, "tags", op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
-// ==================== Deep Nested Fields Tests (3 levels) ====================
+// ==================== Deep Nested Fields (3 levels) ====================
 
 #[derive(DnfEvaluable, Debug)]
 struct Address {
@@ -1297,69 +1528,76 @@ fn test_deep_nested_fields_3_levels() {
         employees: 150,
     };
 
-    // Test 1 level deep: direct field access
-    assert!(test_field_condition(
-        &org,
-        "id",
-        Op::EQ,
-        Value::from(42_u64)
-    ));
-    assert!(test_field_condition(
-        &org,
-        "name",
-        Op::EQ,
-        Value::from("Acme Corp")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        ("id", Op::EQ, Value::from(42_u64), true, "1 level: id"),
+        (
+            "name",
+            Op::EQ,
+            Value::from("Acme Corp"),
+            true,
+            "1 level: name",
+        ),
+        (
+            "location.building",
+            Op::EQ,
+            Value::from("Tower A"),
+            true,
+            "2 levels: building",
+        ),
+        (
+            "location.floor",
+            Op::EQ,
+            Value::from(5),
+            true,
+            "2 levels: floor",
+        ),
+        (
+            "location.address.city",
+            Op::EQ,
+            Value::from("Boston"),
+            true,
+            "3 levels: city",
+        ),
+        (
+            "location.address.street",
+            Op::EQ,
+            Value::from("123 Main St"),
+            true,
+            "3 levels: street",
+        ),
+        (
+            "location.address.zip",
+            Op::EQ,
+            Value::from("02101"),
+            true,
+            "3 levels: zip",
+        ),
+        (
+            "location.address.city",
+            Op::STARTS_WITH,
+            Value::from("Bos"),
+            true,
+            "3 levels: starts-with",
+        ),
+        (
+            "location.address.street",
+            Op::CONTAINS,
+            Value::from("Main"),
+            true,
+            "3 levels: contains",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&org, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 
-    // Test 2 levels deep: location.building
-    assert!(test_field_condition(
-        &org,
-        "location.building",
-        Op::EQ,
-        Value::from("Tower A")
-    ));
-    assert!(test_field_condition(
-        &org,
-        "location.floor",
-        Op::EQ,
-        Value::from(5)
-    ));
-
-    // Test 3 levels deep: location.address.city
-    assert!(test_field_condition(
-        &org,
-        "location.address.city",
-        Op::EQ,
-        Value::from("Boston")
-    ));
-    assert!(test_field_condition(
-        &org,
-        "location.address.street",
-        Op::EQ,
-        Value::from("123 Main St")
-    ));
-    assert!(test_field_condition(
-        &org,
-        "location.address.zip",
-        Op::EQ,
-        Value::from("02101")
-    ));
-
-    // Test 3 levels deep with string operations
-    assert!(test_field_condition(
-        &org,
-        "location.address.city",
-        Op::STARTS_WITH,
-        Value::from("Bos")
-    ));
-    assert!(test_field_condition(
-        &org,
-        "location.address.street",
-        Op::CONTAINS,
-        Value::from("Main")
-    ));
-
-    // Test complex query with multiple nesting levels
+    // Complex query with multiple nesting levels
     let query = DnfQuery::builder()
         .or(|c| {
             c.and("employees", Op::GT, 100)
@@ -1369,18 +1607,16 @@ fn test_deep_nested_fields_3_levels() {
         .build();
     assert!(query.evaluate(&org));
 
-    // Test DNF query: (city == "Boston" AND floor > 3) OR (employees > 200)
+    // DNF query: (city == "Boston" AND floor > 3) OR (employees > 200)
     let query = DnfQuery::builder()
-        // First conjunction: city == "Boston" AND floor > 3 (will pass)
         .or(|c| {
             c.and("location.address.city", Op::EQ, "Boston")
                 .and("location.floor", Op::GT, 3)
         })
-        // Second conjunction: employees > 200 (will fail)
         .or(|c| c.and("employees", Op::GT, 200))
         .build();
 
-    assert!(query.evaluate(&org)); // Should pass because first conjunction matches
+    assert!(query.evaluate(&org)); // Passes (first conjunction)
 }
 
 #[test]
@@ -1400,24 +1636,34 @@ fn test_deep_nested_fields_nonexistent_path() {
         employees: 50,
     };
 
-    // Test with incorrect nested field path - should not match
-    assert!(!test_field_condition(
-        &org,
-        "location.address.country",
-        Op::EQ,
-        Value::from("USA")
-    ));
-
-    // Test with invalid path depth
-    assert!(!test_field_condition(
-        &org,
-        "location.address.city.name",
-        Op::EQ,
-        Value::from("Boston")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "location.address.country",
+            Op::EQ,
+            Value::from("USA"),
+            false,
+            "incorrect nested field path returns false",
+        ),
+        (
+            "location.address.city.name",
+            Op::EQ,
+            Value::from("Boston"),
+            false,
+            "invalid path depth returns false",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&org, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
-// ==================== Custom Iterator Attribute Tests ====================
+// ==================== Custom Iterator Attribute ====================
 
 use std::collections::LinkedList;
 
@@ -1448,50 +1694,57 @@ fn test_dnf_iter_attribute_with_linked_list() {
         scores,
     };
 
-    // Test CONTAINS on LinkedList<String>
-    assert!(test_field_condition(
-        &doc,
-        "tags",
-        Op::CONTAINS,
-        Value::from("rust")
-    ));
-
-    // Test not CONTAINS
-    assert!(!test_field_condition(
-        &doc,
-        "tags",
-        Op::CONTAINS,
-        Value::from("python")
-    ));
-
-    // Test ANY OF on LinkedList<String>
-    assert!(test_field_condition(
-        &doc,
-        "tags",
-        Op::ANY_OF,
-        Value::from(vec!["rust", "java"])
-    ));
-
-    // Test ALL OF on LinkedList<i32>
-    assert!(test_field_condition(
-        &doc,
-        "scores",
-        Op::ALL_OF,
-        Value::from(vec![85, 90])
-    ));
-
-    // Test CONTAINS on LinkedList<i32>
-    assert!(test_field_condition(
-        &doc,
-        "scores",
-        Op::CONTAINS,
-        Value::from(90)
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "tags",
+            Op::CONTAINS,
+            Value::from("rust"),
+            true,
+            "CONTAINS on LinkedList<String>",
+        ),
+        (
+            "tags",
+            Op::CONTAINS,
+            Value::from("python"),
+            false,
+            "missing element",
+        ),
+        (
+            "tags",
+            Op::ANY_OF,
+            Value::from(vec!["rust", "java"]),
+            true,
+            "ANY_OF on LinkedList<String>",
+        ),
+        (
+            "scores",
+            Op::ALL_OF,
+            Value::from(vec![85, 90]),
+            true,
+            "ALL_OF on LinkedList<i32>",
+        ),
+        (
+            "scores",
+            Op::CONTAINS,
+            Value::from(90),
+            true,
+            "CONTAINS on LinkedList<i32>",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&doc, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
 fn test_dnf_iter_field_kind() {
-    // Verify that fields with #[dnf(iter)] are reported as Iter kind
+    // Verify #[dnf(iter)] fields are reported as Iter kind
     let fields: Vec<_> = DocumentWithLinkedList::fields().collect();
 
     let tags_field = fields.iter().find(|f| f.name() == "tags").unwrap();
@@ -1501,16 +1754,14 @@ fn test_dnf_iter_field_kind() {
     assert_eq!(scores_field.kind(), dnf::FieldKind::Iter);
 }
 
-// ==================== Nested Collections Tests ====================
+// ==================== Nested Collections ====================
 
-/// Office location for testing nested collections
 #[derive(DnfEvaluable, Debug, Clone)]
 struct OfficeLocation {
     city: String,
     zip: String,
 }
 
-/// Company with Vec of nested OfficeLocation structs (auto-detected, no attribute needed)
 #[derive(DnfEvaluable, Debug)]
 struct CompanyWithOffices {
     name: String,
@@ -1537,37 +1788,45 @@ fn test_nested_vec_any_semantics() {
         ],
     };
 
-    // offices.city == "Boston" -> any office has city == "Boston"
-    assert!(test_field_condition(
-        &company,
-        "offices.city",
-        Op::EQ,
-        Value::from("Boston")
-    ));
-
-    // offices.city == "LA" -> no office has city == "LA"
-    assert!(!test_field_condition(
-        &company,
-        "offices.city",
-        Op::EQ,
-        Value::from("LA")
-    ));
-
-    // offices.city CONTAINS "New" -> any office city contains "New"
-    assert!(test_field_condition(
-        &company,
-        "offices.city",
-        Op::CONTAINS,
-        Value::from("New")
-    ));
-
-    // offices.zip STARTS WITH "100" -> any office zip starts with "100"
-    assert!(test_field_condition(
-        &company,
-        "offices.zip",
-        Op::STARTS_WITH,
-        Value::from("100")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "offices.city",
+            Op::EQ,
+            Value::from("Boston"),
+            true,
+            "any office has city Boston",
+        ),
+        (
+            "offices.city",
+            Op::EQ,
+            Value::from("LA"),
+            false,
+            "no office has city LA",
+        ),
+        (
+            "offices.city",
+            Op::CONTAINS,
+            Value::from("New"),
+            true,
+            "any office city contains New",
+        ),
+        (
+            "offices.zip",
+            Op::STARTS_WITH,
+            Value::from("100"),
+            true,
+            "any office zip starts with 100",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&company, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -1577,7 +1836,7 @@ fn test_nested_vec_empty() {
         offices: vec![],
     };
 
-    // Empty collection -> any() returns false
+    // Empty collection returns false
     assert!(!test_field_condition(
         &company,
         "offices.city",
@@ -1586,13 +1845,183 @@ fn test_nested_vec_empty() {
     ));
 }
 
-/// Test with HashMap containing nested structs
+// Regression: an operator that does not apply to the leaf field must stay false
+// when negated, on every nested/collection dispatch path.
+#[derive(DnfEvaluable, Debug, Clone)]
+struct NestedCity {
+    city: String,
+}
+
+#[derive(DnfEvaluable, Debug, Clone)]
+struct NegationFixture {
+    city: String,
+    #[dnf(nested)]
+    address: NestedCity,
+    offices: Vec<NestedCity>,
+    optional_offices: Option<Vec<NestedCity>>,
+    branches: HashMap<String, NestedCity>,
+    optional_branches: Option<HashMap<String, NestedCity>>,
+    labels: HashMap<String, String>,
+}
+
+fn negation_fixture() -> NegationFixture {
+    let branch = NestedCity {
+        city: "Paris".to_string(),
+    };
+    NegationFixture {
+        city: "Paris".to_string(),
+        address: NestedCity {
+            city: "Paris".to_string(),
+        },
+        offices: vec![branch.clone()],
+        optional_offices: Some(vec![branch.clone()]),
+        branches: HashMap::from([("hq".to_string(), branch.clone())]),
+        optional_branches: Some(HashMap::from([("hq".to_string(), branch)])),
+        labels: HashMap::from([("kind".to_string(), "office".to_string())]),
+    }
+}
+
+#[test]
+fn test_inapplicable_negated_operator_stays_false() {
+    let fixture = negation_fixture();
+    let range = || Value::from(vec![1i64, 2]);
+
+    // (field, operator, value, expected, description)
+    let cases = vec![
+        // Control: direct and scalar-nested fields are already correct.
+        ("city", Op::NOT_BETWEEN, range(), false, "scalar string"),
+        (
+            "address.city",
+            Op::NOT_BETWEEN,
+            range(),
+            false,
+            "scalar nested",
+        ),
+        // Nested collections and maps used to flip inapplicable `false` to `true`.
+        (
+            "offices.city",
+            Op::NOT_BETWEEN,
+            range(),
+            false,
+            "nested Vec",
+        ),
+        (
+            "optional_offices.city",
+            Op::NOT_BETWEEN,
+            range(),
+            false,
+            "nested Option<Vec>",
+        ),
+        (
+            "branches.@values.city",
+            Op::NOT_BETWEEN,
+            range(),
+            false,
+            "nested map @values",
+        ),
+        (
+            "optional_branches.@values.city",
+            Op::NOT_BETWEEN,
+            range(),
+            false,
+            "nested Option<map> @values",
+        ),
+        (
+            "branches[\"hq\"].city",
+            Op::NOT_BETWEEN,
+            range(),
+            false,
+            "nested map at key",
+        ),
+        (
+            "optional_branches[\"hq\"].city",
+            Op::NOT_BETWEEN,
+            range(),
+            false,
+            "nested Option<map> at key",
+        ),
+        (
+            "labels.[\"kind\"]",
+            Op::NOT_BETWEEN,
+            range(),
+            false,
+            "plain map at key",
+        ),
+        // Applicable operators keep their normal negated semantics.
+        (
+            "offices.city",
+            Op::NE,
+            Value::from("Rome"),
+            true,
+            "nested Vec NE: no city matches Rome",
+        ),
+        (
+            "offices.city",
+            Op::NE,
+            Value::from("Paris"),
+            false,
+            "nested Vec NE: a city matches Paris",
+        ),
+        (
+            "labels.[\"missing\"]",
+            Op::NE,
+            Value::from("x"),
+            true,
+            "missing key behaves like null for NE",
+        ),
+    ];
+
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&fixture, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+}
+
+#[test]
+fn test_inapplicable_negated_operator_on_absent_optional_fields() {
+    let fixture = NegationFixture {
+        optional_offices: None,
+        optional_branches: None,
+        ..negation_fixture()
+    };
+
+    let cases = vec![
+        (
+            "optional_offices.city",
+            Op::EQ,
+            Value::from("Paris"),
+            false,
+            "absent Option<Vec> EQ",
+        ),
+        (
+            "optional_offices.city",
+            Op::NE,
+            Value::from("Paris"),
+            true,
+            "absent Option<Vec> NE",
+        ),
+    ];
+
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&fixture, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+}
+
 use std::collections::HashMap;
 
 #[derive(DnfEvaluable, Debug)]
 struct OrgWithBranches {
     name: String,
-    branches: HashMap<String, OfficeLocation>, // Auto-detected as nested
+    branches: HashMap<String, OfficeLocation>, // Auto-detected
 }
 
 #[test]
@@ -1618,69 +2047,45 @@ fn test_nested_hashmap_values_any_semantics() {
         branches,
     };
 
-    // branches.@values.city == "Boston" -> explicit @values, any branch has city == "Boston"
-    assert!(test_field_condition(
-        &org,
-        "branches.@values.city",
-        Op::EQ,
-        Value::from("Boston")
-    ));
-
-    // branches.@values.city == "Chicago" -> no branch has city == "Chicago"
-    assert!(!test_field_condition(
-        &org,
-        "branches.@values.city",
-        Op::EQ,
-        Value::from("Chicago")
-    ));
-
-    // branches.@values.zip STARTS WITH "98" -> Seattle's zip
-    assert!(test_field_condition(
-        &org,
-        "branches.@values.zip",
-        Op::STARTS_WITH,
-        Value::from("98")
-    ));
-}
-
-#[test]
-fn test_nested_hashmap_explicit_values_syntax() {
-    let mut branches = HashMap::new();
-    branches.insert(
-        "hq".to_string(),
-        OfficeLocation {
-            city: "Boston".to_string(),
-            zip: "02101".to_string(),
-        },
-    );
-    branches.insert(
-        "west".to_string(),
-        OfficeLocation {
-            city: "Seattle".to_string(),
-            zip: "98101".to_string(),
-        },
-    );
-
-    let org = OrgWithBranches {
-        name: "Tech Inc".to_string(),
-        branches,
-    };
-
-    // branches.@values.city == "Boston" -> explicit @values syntax
-    assert!(test_field_condition(
-        &org,
-        "branches.@values.city",
-        Op::EQ,
-        Value::from("Boston")
-    ));
-
-    // branches.@values.zip CONTAINS "021" -> explicit @values syntax
-    assert!(test_field_condition(
-        &org,
-        "branches.@values.zip",
-        Op::CONTAINS,
-        Value::from("021")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "branches.@values.city",
+            Op::EQ,
+            Value::from("Boston"),
+            true,
+            "@values: any branch has city Boston",
+        ),
+        (
+            "branches.@values.city",
+            Op::EQ,
+            Value::from("Chicago"),
+            false,
+            "@values: no branch has city Chicago",
+        ),
+        (
+            "branches.@values.zip",
+            Op::STARTS_WITH,
+            Value::from("98"),
+            true,
+            "@values: Seattle zip starts with 98",
+        ),
+        (
+            "branches.@values.zip",
+            Op::CONTAINS,
+            Value::from("021"),
+            true,
+            "@values: Boston zip contains 021",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&org, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -1706,21 +2111,23 @@ fn test_nested_hashmap_keys_access() {
         branches,
     };
 
-    // branches.@keys CONTAINS "headquarters" -> keys iteration
-    assert!(test_field_condition(
-        &org,
-        "branches.@keys",
-        Op::CONTAINS,
-        Value::from("headquarters")
-    ));
-
-    // branches.@keys CONTAINS "europe" -> no such key
-    assert!(!test_field_condition(
-        &org,
-        "branches.@keys",
-        Op::CONTAINS,
-        Value::from("europe")
-    ));
+    let cases = vec![
+        // (value, expected, description)
+        (
+            Value::from("headquarters"),
+            true,
+            "existing key is contained",
+        ),
+        (Value::from("europe"), false, "missing key is not contained"),
+    ];
+    for (value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&org, "branches.@keys", Op::CONTAINS, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -1746,37 +2153,45 @@ fn test_nested_hashmap_specific_key_access() {
         branches,
     };
 
-    // branches["hq"].city == "Boston" -> specific key access
-    assert!(test_field_condition(
-        &org,
-        "branches.[\"hq\"].city",
-        Op::EQ,
-        Value::from("Boston")
-    ));
-
-    // branches["hq"].city == "Seattle" -> wrong value
-    assert!(!test_field_condition(
-        &org,
-        "branches.[\"hq\"].city",
-        Op::EQ,
-        Value::from("Seattle")
-    ));
-
-    // branches["west"].zip STARTS WITH "98"
-    assert!(test_field_condition(
-        &org,
-        "branches.[\"west\"].zip",
-        Op::STARTS_WITH,
-        Value::from("98")
-    ));
-
-    // branches["nonexistent"].city == "Boston" -> key doesn't exist
-    assert!(!test_field_condition(
-        &org,
-        "branches.[\"nonexistent\"].city",
-        Op::EQ,
-        Value::from("Boston")
-    ));
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "branches.[\"hq\"].city",
+            Op::EQ,
+            Value::from("Boston"),
+            true,
+            "specific key access matches",
+        ),
+        (
+            "branches.[\"hq\"].city",
+            Op::EQ,
+            Value::from("Seattle"),
+            false,
+            "specific key access with wrong value",
+        ),
+        (
+            "branches.[\"west\"].zip",
+            Op::STARTS_WITH,
+            Value::from("98"),
+            true,
+            "specific key starts-with",
+        ),
+        (
+            "branches.[\"nonexistent\"].city",
+            Op::EQ,
+            Value::from("Boston"),
+            false,
+            "missing key returns false",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&org, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }
 
 #[test]
@@ -1955,9 +2370,20 @@ struct DocWithOptionalCow {
 
 #[test]
 fn test_optional_cow_str_field() {
-    let test_cases = vec![
-        // (field, op, value, expected, description)
+    let doc = DocWithOptionalCow {
+        title: Some(Cow::Borrowed("Test")),
+        tags: None,
+    };
+
+    let doc_none = DocWithOptionalCow {
+        title: None,
+        tags: None,
+    };
+
+    let cases = vec![
+        // (data, field, op, value, expected, description)
         (
+            &doc,
             "title",
             Op::EQ,
             Value::from("Test"),
@@ -1965,40 +2391,30 @@ fn test_optional_cow_str_field() {
             "Some cow equals",
         ),
         (
+            &doc,
             "title",
             Op::CONTAINS,
             Value::from("es"),
             true,
             "Some cow contains",
         ),
+        (
+            &doc_none,
+            "title",
+            Op::EQ,
+            Value::None,
+            true,
+            "None cow equals Value::None",
+        ),
     ];
-
-    let doc = DocWithOptionalCow {
-        title: Some(Cow::Borrowed("Test")),
-        tags: None,
-    };
-
-    for (field, op, value, expected, desc) in test_cases {
+    for (data, field, op, value, expected, desc) in cases {
         assert_eq!(
-            test_field_condition(&doc, field, op, value),
+            test_field_condition(data, field, op, value),
             expected,
             "Failed: {}",
             desc
         );
     }
-
-    // Test None case
-    let doc_none = DocWithOptionalCow {
-        title: None,
-        tags: None,
-    };
-
-    assert!(test_field_condition(
-        &doc_none,
-        "title",
-        Op::EQ,
-        Value::None
-    ));
 }
 
 // ==================== Box<str> Tests ====================
@@ -2018,19 +2434,49 @@ fn test_box_str_field() {
         nickname: Some("rusty".into()),
     };
 
-    let test_cases = vec![
-        ("title", Op::EQ, Value::from("Hello"), true, "equals"),
-        ("title", Op::NE, Value::from("World"), true, "not equals"),
-        ("title", Op::CONTAINS, Value::from("ell"), true, "contains"),
+    let doc_none = DocWithBoxStr {
+        title: "x".into(),
+        tag: "y".into(),
+        nickname: None,
+    };
+
+    let cases = vec![
+        // (data, field, op, value, expected, description)
+        (&doc, "title", Op::EQ, Value::from("Hello"), true, "equals"),
         (
+            &doc,
+            "title",
+            Op::NE,
+            Value::from("World"),
+            true,
+            "not equals",
+        ),
+        (
+            &doc,
+            "title",
+            Op::CONTAINS,
+            Value::from("ell"),
+            true,
+            "contains",
+        ),
+        (
+            &doc,
             "title",
             Op::STARTS_WITH,
             Value::from("Hel"),
             true,
             "starts with",
         ),
-        ("title", Op::ENDS_WITH, Value::from("lo"), true, "ends with"),
         (
+            &doc,
+            "title",
+            Op::ENDS_WITH,
+            Value::from("lo"),
+            true,
+            "ends with",
+        ),
+        (
+            &doc,
             "tag",
             Op::EQ,
             Value::from("rust"),
@@ -2038,6 +2484,7 @@ fn test_box_str_field() {
             "second field equals",
         ),
         (
+            &doc,
             "nickname",
             Op::EQ,
             Value::from("rusty"),
@@ -2045,15 +2492,388 @@ fn test_box_str_field() {
             "Some<Box<str>> equals",
         ),
         (
+            &doc,
             "nickname",
             Op::CONTAINS,
             Value::from("ust"),
             true,
             "Some<Box<str>> contains",
         ),
+        (
+            &doc_none,
+            "nickname",
+            Op::EQ,
+            Value::None,
+            true,
+            "None<Box<str>> equals Value::None",
+        ),
     ];
 
-    for (field, op, value, expected, desc) in test_cases {
+    for (data, field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(data, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+}
+
+// ==================== D2 + D3 review regression ====================
+//
+// One consolidated regression test for the `doc/REVIEW.md` derive issues:
+// - D2: nested collection negations must apply `inverse` outside the iteration
+//   (empty/`None` collections included).
+// - D3: `Option<Nested>` presence (`== null` / `!= null`), dotted syntax for
+//   plain maps (`@keys` / `@values` / `["key"]`), and full-path validation
+//   (reject `scalar.tail`, `collection.unknown`, targetless maps).
+
+#[derive(DnfEvaluable, Debug)]
+struct DocWithMetadata {
+    title: String,
+    metadata: HashMap<String, String>,
+}
+
+#[derive(DnfEvaluable, Debug)]
+struct CompanyWithOptionalOffices {
+    name: String,
+    offices: Option<Vec<OfficeLocation>>,
+}
+
+#[derive(DnfEvaluable, Debug)]
+struct OrgWithOptionalBranches {
+    name: String,
+    branches: Option<HashMap<String, OfficeLocation>>,
+}
+
+#[derive(DnfEvaluable, Debug)]
+struct PersonWithOptionalAddress {
+    name: String,
+    #[dnf(nested)]
+    address: Option<Address>,
+}
+
+/// Returns whether `field op value` passes validation for `T`.
+fn validates<T: DnfEvaluable>(field: &str, op: Op, value: Value) -> bool {
+    DnfQuery::builder()
+        .or(|c| c.and(field.to_string(), op, value))
+        .build()
+        .validate::<T>()
+        .is_ok()
+}
+
+#[test]
+fn test_nested_collection_negation_applies_outside_iteration() {
+    // Negated forms on a populated collection mean "no element matches".
+    let company = CompanyWithOffices {
+        name: "Acme".into(),
+        offices: vec![
+            OfficeLocation {
+                city: "Boston".into(),
+                zip: "02101".into(),
+            },
+            OfficeLocation {
+                city: "New York".into(),
+                zip: "10001".into(),
+            },
+        ],
+    };
+
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "offices.city",
+            Op::EQ,
+            Value::from("Boston"),
+            true,
+            "positive form matches an element",
+        ),
+        (
+            "offices.city",
+            Op::NE,
+            Value::from("Boston"),
+            false,
+            "negated equality is false when an element matches",
+        ),
+        (
+            "offices.city",
+            Op::NOT_CONTAINS,
+            Value::from("Bos"),
+            false,
+            "negated contains is false when an element matches",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&company, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+
+    // An empty collection: `==` is false and `!=` flips it to true.
+    let empty = CompanyWithOffices {
+        name: "Empty".into(),
+        offices: vec![],
+    };
+
+    let cases = vec![
+        (
+            "offices.city",
+            Op::EQ,
+            Value::from("Boston"),
+            false,
+            "empty collection equality is false",
+        ),
+        (
+            "offices.city",
+            Op::NE,
+            Value::from("Boston"),
+            true,
+            "inverse flips the empty result",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&empty, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+
+    // A `None` collection behaves like an empty one.
+    let none_offices = CompanyWithOptionalOffices {
+        name: "None".into(),
+        offices: None,
+    };
+
+    let cases = vec![
+        (
+            "offices.city",
+            Op::EQ,
+            Value::from("Boston"),
+            false,
+            "None collection equality is false",
+        ),
+        (
+            "offices.city",
+            Op::NE,
+            Value::from("Boston"),
+            true,
+            "None collection inverse is true",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&none_offices, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+
+    // Map `@values` negation on a populated map.
+    let mut branches = HashMap::new();
+    branches.insert(
+        "hq".into(),
+        OfficeLocation {
+            city: "Boston".into(),
+            zip: "02101".into(),
+        },
+    );
+    let org = OrgWithBranches {
+        name: "Tech".into(),
+        branches,
+    };
+
+    let cases = vec![(
+        "branches.@values.city",
+        Op::NE,
+        Value::from("Boston"),
+        false,
+        "@values negation is false when a value matches",
+    )];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&org, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+
+    // Map `@values` / `@keys` on a `None` map.
+    let none_branches = OrgWithOptionalBranches {
+        name: "None".into(),
+        branches: None,
+    };
+
+    let cases = vec![
+        (
+            "branches.@values.city",
+            Op::EQ,
+            Value::from("Boston"),
+            false,
+            "None map @values equality is false",
+        ),
+        (
+            "branches.@values.city",
+            Op::NE,
+            Value::from("Boston"),
+            true,
+            "None map @values inverse is true",
+        ),
+        (
+            "branches.@keys",
+            Op::CONTAINS,
+            Value::from("hq"),
+            false,
+            "None map @keys contains is false",
+        ),
+        (
+            "branches.@keys",
+            Op::NOT_CONTAINS,
+            Value::from("hq"),
+            true,
+            "None map @keys negated contains is true",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(&none_branches, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+}
+
+#[test]
+fn test_option_nested_presence() {
+    let no_addr = PersonWithOptionalAddress {
+        name: "A".into(),
+        address: None,
+    };
+    let with_addr = PersonWithOptionalAddress {
+        name: "B".into(),
+        address: Some(Address {
+            street: "1 Main".into(),
+            city: "Boston".into(),
+            zip: "02101".into(),
+        }),
+    };
+
+    let cases = vec![
+        // (data, field, op, value, expected, description)
+        (
+            &no_addr,
+            "address",
+            Op::EQ,
+            Value::None,
+            true,
+            "absent Option<Nested> equals Value::None",
+        ),
+        (
+            &no_addr,
+            "address",
+            Op::NE,
+            Value::None,
+            false,
+            "absent Option<Nested> is not unequal to Value::None",
+        ),
+        (
+            &with_addr,
+            "address",
+            Op::EQ,
+            Value::None,
+            false,
+            "present Option<Nested> is not equal to Value::None",
+        ),
+        (
+            &with_addr,
+            "address",
+            Op::NE,
+            Value::None,
+            true,
+            "present Option<Nested> is unequal to Value::None",
+        ),
+        (
+            &with_addr,
+            "address.city",
+            Op::EQ,
+            Value::from("Boston"),
+            true,
+            "nested access works through the Option",
+        ),
+    ];
+    for (data, field, op, value, expected, desc) in cases {
+        assert_eq!(
+            test_field_condition(data, field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+}
+
+#[test]
+fn test_plain_map_dotted_syntax() {
+    let mut metadata = HashMap::new();
+    metadata.insert("author".into(), "Alice".into());
+    metadata.insert("version".into(), "1.0".into());
+    let doc = DocWithMetadata {
+        title: "README".into(),
+        metadata,
+    };
+
+    let cases = vec![
+        // (field, op, value, expected, description)
+        (
+            "metadata.@keys",
+            Op::CONTAINS,
+            Value::from("author"),
+            true,
+            "@keys contains an existing key",
+        ),
+        (
+            "metadata.@keys",
+            Op::CONTAINS,
+            Value::from("nope"),
+            false,
+            "@keys does not contain a missing key",
+        ),
+        (
+            "metadata.@values",
+            Op::CONTAINS,
+            Value::from("Alice"),
+            true,
+            "@values contains an existing value",
+        ),
+        (
+            "metadata.[\"author\"]",
+            Op::EQ,
+            Value::from("Alice"),
+            true,
+            "bracket key access matches",
+        ),
+        (
+            "metadata.[\"nope\"]",
+            Op::EQ,
+            Value::from("Alice"),
+            false,
+            "missing bracket key equality is false",
+        ),
+        (
+            "metadata.[\"nope\"]",
+            Op::NE,
+            Value::from("Alice"),
+            true,
+            "missing bracket key negation is true",
+        ),
+    ];
+    for (field, op, value, expected, desc) in cases {
         assert_eq!(
             test_field_condition(&doc, field, op, value),
             expected,
@@ -2061,17 +2881,111 @@ fn test_box_str_field() {
             desc
         );
     }
+}
 
-    // Option<Box<str>>: None compares equal to Value::None.
-    let doc_none = DocWithBoxStr {
-        title: "x".into(),
-        tag: "y".into(),
-        nickname: None,
-    };
-    assert!(test_field_condition(
-        &doc_none,
-        "nickname",
-        Op::EQ,
-        Value::None
-    ));
+#[test]
+fn test_full_path_validation() {
+    // Valid nested paths are accepted; invalid tails are rejected.
+    let company_cases = vec![
+        (
+            "offices.city",
+            Op::EQ,
+            Value::from("Boston"),
+            true,
+            "valid collection field path",
+        ),
+        (
+            "offices.nope",
+            Op::EQ,
+            Value::from("x"),
+            false,
+            "unknown collection tail is rejected",
+        ),
+        (
+            "name.foo",
+            Op::EQ,
+            Value::from("x"),
+            false,
+            "tail on a scalar is rejected",
+        ),
+    ];
+    for (field, op, value, expected, desc) in company_cases {
+        assert_eq!(
+            validates::<CompanyWithOffices>(field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+
+    let org_cases = vec![
+        (
+            "branches.@keys",
+            Op::CONTAINS,
+            Value::from("hq"),
+            true,
+            "valid @keys path",
+        ),
+        (
+            "branches.@values.city",
+            Op::EQ,
+            Value::from("Boston"),
+            true,
+            "valid @values nested path",
+        ),
+        (
+            "branches.@values.nope",
+            Op::EQ,
+            Value::from("x"),
+            false,
+            "unknown @values tail is rejected",
+        ),
+    ];
+    for (field, op, value, expected, desc) in org_cases {
+        assert_eq!(
+            validates::<OrgWithBranches>(field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
+
+    let doc_cases = vec![
+        (
+            "metadata.@keys",
+            Op::CONTAINS,
+            Value::from("author"),
+            true,
+            "valid @keys path",
+        ),
+        (
+            "metadata.[\"author\"]",
+            Op::EQ,
+            Value::from("Alice"),
+            true,
+            "valid bracket key path",
+        ),
+        (
+            "metadata",
+            Op::EQ,
+            Value::from("x"),
+            false,
+            "a map needs a target, scalar comparison is rejected",
+        ),
+        (
+            "metadata",
+            Op::EQ,
+            Value::keys("author"),
+            true,
+            "a map-targeted value is accepted",
+        ),
+    ];
+    for (field, op, value, expected, desc) in doc_cases {
+        assert_eq!(
+            validates::<DocWithMetadata>(field, op, value),
+            expected,
+            "Failed: {}",
+            desc
+        );
+    }
 }

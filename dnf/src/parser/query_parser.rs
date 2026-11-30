@@ -86,6 +86,9 @@ enum OperandSpec {
     Flexible,
     /// Scalar or array inferred from the token, scalar category checked.
     FlexibleScalar,
+    /// Scalar or array inferred from the token, scalar category *not* checked
+    /// (string-ish operators resolve both sides via `as_comparable_str`).
+    StringScalar,
     /// Scalar parsed and category-checked against the field type.
     Typed,
     /// Array literal, element category checked.
@@ -100,10 +103,10 @@ impl OperandSpec {
     /// The match is exhaustive so a new operator must choose its operand shape.
     fn for_operator(base: &BaseOperator) -> Self {
         match base {
-            BaseOperator::Eq
-            | BaseOperator::Contains
-            | BaseOperator::StartsWith
-            | BaseOperator::EndsWith => Self::FlexibleScalar,
+            BaseOperator::Eq => Self::FlexibleScalar,
+            BaseOperator::Contains | BaseOperator::StartsWith | BaseOperator::EndsWith => {
+                Self::StringScalar
+            }
             BaseOperator::Comparison(_) => Self::Typed,
             BaseOperator::AllOf | BaseOperator::AnyOf => Self::Array,
             BaseOperator::Between => Self::Range,
@@ -129,7 +132,7 @@ pub(crate) struct Parser<'a> {
     current: usize,
     fields: HashMap<&'a str, (&'a str, FieldKind)>, // field_name -> (field_type, field_kind)
     input: String,                                  // Original input for error messages
-    novalue_ops: HashSet<String>,                   // Operators that don't need a value
+    novalue_ops: HashSet<&'a str>,                  // Operators that don't need a value
 }
 
 impl<'a> Parser<'a> {
@@ -138,7 +141,7 @@ impl<'a> Parser<'a> {
         tokens: Vec<(Token, std::ops::Range<usize>)>,
         fields: &'a [FieldInfo],
         input: String,
-        novalue_ops: Option<&[String]>,
+        novalue_ops: Option<&[&'a str]>,
     ) -> Self {
         let field_map = fields
             .iter()
@@ -146,7 +149,7 @@ impl<'a> Parser<'a> {
             .collect();
 
         let novalue_ops = novalue_ops
-            .map(|ops| ops.iter().map(|s| s.to_string()).collect())
+            .map(|ops| ops.iter().copied().collect())
             .unwrap_or_default();
 
         Self {
@@ -216,8 +219,8 @@ impl<'a> Parser<'a> {
     /// Parses a numeric literal into [`Value::Float`], [`Value::Int`], or
     /// [`Value::Uint`], inferring the variant from the literal's *shape*.
     ///
-    /// The field type is never consulted: the evaluator compares numeric
-    /// variants cross-type, so the literal's text alone determines the variant.
+    /// Shape alone picks the variant (the evaluator compares numeric variants
+    /// cross-type):
     ///
     /// | Literal shape          | Variant          |
     /// |------------------------|------------------|
@@ -225,39 +228,65 @@ impl<'a> Parser<'a> {
     /// | leading `-`            | [`Value::Int`]   |
     /// | otherwise              | [`Value::Uint`]  |
     ///
-    /// This is the single source of truth for turning literal text into a
-    /// numeric [`Value`]; other parse paths delegate here.
-    ///
     /// # Errors
     ///
     /// Returns [`DnfError::InvalidNumber`] if `num` does not parse into the
-    /// inferred numeric type, for example an integer literal that overflows
-    /// `u64`/`i64` or a malformed float.
-    fn parse_numeric_literal(&self, num: &str, position: usize) -> Result<Value, DnfError> {
+    /// inferred type (malformed, or an overflowing/underflowing float). An
+    /// integer literal overflowing `u64`/`i64` falls back to f64 on a numeric
+    /// field, but is rejected on a non-numeric field.
+    fn parse_numeric_literal(
+        &self,
+        num: &str,
+        position: usize,
+        field_type: Option<&str>,
+    ) -> Result<Value, DnfError> {
+        let invalid = || DnfError::InvalidNumber {
+            value: num.to_string(),
+            position,
+            input: self.input.clone(),
+        };
         if num.contains('.') || num.contains('e') || num.contains('E') {
-            num.parse::<f64>()
-                .map(Value::Float)
-                .map_err(|_| DnfError::InvalidNumber {
-                    value: num.to_string(),
-                    position,
-                    input: self.input.clone(),
-                })
-        } else if num.starts_with('-') {
-            num.parse::<i64>()
-                .map(Value::Int)
-                .map_err(|_| DnfError::InvalidNumber {
-                    value: num.to_string(),
-                    position,
-                    input: self.input.clone(),
-                })
+            // `f64::from_str` maps overflow to `inf` and underflow to `0.0`; reject both.
+            let f = num
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .ok_or_else(invalid)?;
+            if f == 0.0 {
+                // Accept an exact zero only if the mantissa has no non-zero digit.
+                let mantissa = num.split(['e', 'E']).next().unwrap_or(num);
+                let has_nonzero_digit = mantissa
+                    .chars()
+                    .filter(|c| *c != '-' && *c != '+' && *c != '.')
+                    .any(|c| c != '0');
+                if has_nonzero_digit {
+                    return Err(invalid());
+                }
+            }
+            return Ok(Value::Float(f));
+        }
+
+        // Integer-shaped: on overflow, fall back to f64 for a numeric field so an
+        // over-magnitude literal stays meaningful instead of failing to parse.
+        let parsed = if num.starts_with('-') {
+            num.parse::<i64>().map(Value::Int)
         } else {
-            num.parse::<u64>()
-                .map(Value::Uint)
-                .map_err(|_| DnfError::InvalidNumber {
-                    value: num.to_string(),
-                    position,
-                    input: self.input.clone(),
-                })
+            num.parse::<u64>().map(Value::Uint)
+        };
+        match parsed {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                if let Some(ft) = field_type {
+                    if matches!(self.field_category(ft).0, Category::Numeric) {
+                        if let Ok(f) = num.parse::<f64>() {
+                            if f.is_finite() {
+                                return Ok(Value::Float(f));
+                            }
+                        }
+                    }
+                }
+                Err(invalid())
+            }
         }
     }
 
@@ -272,6 +301,9 @@ impl<'a> Parser<'a> {
     /// assert_eq!(parser.field_category("u32"), (Category::Numeric, false));
     /// assert_eq!(parser.field_category("Option<String>"), (Category::Str, true));
     /// ```
+    ///
+    /// Ignored because `Parser` and `Category` are private to the crate; the
+    /// behavior is covered by the unit tests in this module.
     fn field_category(&self, field_type: &str) -> (Category, bool) {
         let unwrapped = self.unwrap_option(field_type);
         let optional = unwrapped.is_some();
@@ -430,18 +462,13 @@ impl<'a> Parser<'a> {
 
     /// Parse a conjunction: '(' condition (AND condition)* ')' | condition (AND condition)*
     fn parse_conjunction(&mut self) -> Result<Conjunction, DnfError> {
-        // Check for opening parenthesis
         let has_parens = self.match_token(&Token::LeftParen);
 
-        // Parse first condition
         let mut conditions = vec![self.parse_condition()?];
-
-        // Parse additional AND conditions
         while self.match_token(&Token::And) {
             conditions.push(self.parse_condition()?);
         }
 
-        // If we had an opening paren, expect a closing one
         if has_parens && !self.match_token(&Token::RightParen) {
             return Err(self.unexpected(")"));
         }
@@ -472,15 +499,14 @@ impl<'a> Parser<'a> {
 
         let operator = self.parse_operator()?;
 
-        // Check if this is a novalue operator
         let is_novalue = if let BaseOperator::Custom(name) = &operator.base {
             self.novalue_ops.contains(name.as_ref())
         } else {
             false
         };
 
-        // Parse the comparison value (skip for novalue operators). Map field
-        // types have no scalar category, so category checks are inert there.
+        // Skip for novalue operators. Map fields have no scalar category, so
+        // category checks are inert there.
         let raw_value = if is_novalue {
             Value::None
         } else {
@@ -488,7 +514,6 @@ impl<'a> Parser<'a> {
             self.parse_operand(spec, &field_name_str, (field_type, field_kind))?
         };
 
-        // Wrap value in map target if present
         let value = match map_target {
             Some(MapTarget::AtKey(key)) => Value::AtKey(key, Box::new(raw_value)),
             Some(MapTarget::Keys) => Value::Keys(Box::new(raw_value)),
@@ -528,9 +553,12 @@ impl<'a> Parser<'a> {
         let position = self.span().start;
         match spec {
             // Operand semantics are user-defined (e.g. `name FUZZY 5`).
-            OperandSpec::Flexible => self.parse_value_flexible(field_name),
-            OperandSpec::FlexibleScalar => {
-                let value = self.parse_value_flexible(field_name)?;
+            OperandSpec::Flexible => self.parse_value_flexible(field_name, None),
+            // `FlexibleScalar` gates the operand by category; `StringScalar` does
+            // not (string-ish ops resolve both sides via `as_comparable_str`, so
+            // any scalar needle is meaningful on either field kind).
+            OperandSpec::FlexibleScalar | OperandSpec::StringScalar => {
+                let value = self.parse_value_flexible(field_name, Some(field_type))?;
                 // An array operand can never equal or match a scalar field.
                 if field_kind == FieldKind::Scalar && Self::is_array(&value) {
                     return Err(self.unexpected_at(
@@ -539,22 +567,23 @@ impl<'a> Parser<'a> {
                         position,
                     ));
                 }
-                self.check_scalar_category(field_name, field_type, &value, position)?;
+                if spec == OperandSpec::FlexibleScalar {
+                    self.check_scalar_category(field_name, field_type, &value, position)?;
+                }
                 Ok(value)
             }
             OperandSpec::Typed => self.parse_value(field_name, field_type),
             // Rejects a bare scalar operand (e.g. `status IN "active"`):
             // `parse_array` errors unless the next token opens an array.
             OperandSpec::Array => {
-                let value = self.parse_array(field_name)?;
+                let value = self.parse_array(field_name, Some(field_type))?;
                 self.check_array_category(field_name, field_type, &value, position)?;
                 Ok(value)
             }
-            // Bounds are checked by element category (a numeric field rejects
-            // string/bool bounds), while width/sign/float-to-int leniency stays
-            // deferred to eval.
+            // Bounds checked by element category; width/sign/float-to-int
+            // leniency stays deferred to eval.
             OperandSpec::Range => {
-                let value = self.parse_array(field_name)?;
+                let value = self.parse_array(field_name, Some(field_type))?;
                 self.check_array_category(field_name, field_type, &value, position)?;
                 let len = array_len(&value);
                 if len != 2 {
@@ -573,8 +602,7 @@ impl<'a> Parser<'a> {
     ///
     /// For bracket access the key is consumed too and stored in the target.
     fn parse_map_target(&mut self, field_kind: FieldKind) -> Result<Option<MapTarget>, DnfError> {
-        // The peeked token both selects the target and names the syntax for the
-        // shared non-map-field guard below.
+        // The peeked token selects the target and names the syntax for the guard below.
         let syntax = match self.peek() {
             Some(Token::MapKeys) => ".@keys",
             Some(Token::MapValues) => ".@values",
@@ -607,7 +635,6 @@ impl<'a> Parser<'a> {
             None => return Err(self.unexpected_eof()),
         };
 
-        // Expect closing bracket
         if !self.match_token(&Token::RightBracket) {
             return Err(self.unexpected("]"));
         }
@@ -645,10 +672,10 @@ impl<'a> Parser<'a> {
 
     /// Parses a scalar value and checks its category against `field_type`.
     ///
-    /// The literal's variant is inferred from its *shape* (see
-    /// [`parse_numeric_literal`](Self::parse_numeric_literal)); the field type is
-    /// consulted only for a coarse category check, never to gate a numeric
-    /// literal's width or sign. A `null` literal is accepted only for `Option<T>`.
+    /// The variant is inferred by shape (see
+    /// [`parse_numeric_literal`](Self::parse_numeric_literal)); the field type
+    /// drives only the coarse category check and the overflow fallback. A `null`
+    /// literal is accepted only for `Option<T>`.
     ///
     /// # Errors
     ///
@@ -660,7 +687,7 @@ impl<'a> Parser<'a> {
     fn parse_value(&mut self, field_name: &str, field_type: &str) -> Result<Value, DnfError> {
         let position = self.span().start;
         let token = self.advance().ok_or_else(|| self.unexpected_eof())?;
-        let value = self.scalar_from_token(token, position, "value")?;
+        let value = self.scalar_from_token(token, position, "value", Some(field_type))?;
 
         // `scalar_from_token` never yields an array, so the only uncategorized
         // scalar is `Value::None` (a `null` literal), allowed only for `Option<T>`.
@@ -676,18 +703,24 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    /// Parse a value without field type constraints (for string operators).
-    /// Accepts strings, numbers, booleans, and arrays, inferring types from the token.
-    fn parse_value_flexible(&mut self, field_name: &str) -> Result<Value, DnfError> {
+    /// Parses a value with no field-type constraint or only a coarse category
+    /// check. Accepts scalars and arrays, inferring types from the token.
+    /// `field_type` informs the numeric overflow fallback; `None` keeps the
+    /// lenient behavior.
+    fn parse_value_flexible(
+        &mut self,
+        field_name: &str,
+        field_type: Option<&str>,
+    ) -> Result<Value, DnfError> {
         let position = self.span().start;
 
         // Check for array literal
         if self.peek() == Some(&Token::LeftBracket) {
-            return self.parse_array(field_name);
+            return self.parse_array(field_name, field_type);
         }
 
         let token = self.advance().ok_or_else(|| self.unexpected_eof())?;
-        self.scalar_from_token(token, position, "value or array")
+        self.scalar_from_token(token, position, "value or array", field_type)
     }
 
     /// Maps `values` through `extract` and collects into a boxed slice.
@@ -705,29 +738,27 @@ impl<'a> Parser<'a> {
             .map(Vec::into_boxed_slice)
     }
 
-    fn parse_array(&mut self, field_name: &str) -> Result<Value, DnfError> {
-        // Consume '['
+    fn parse_array(
+        &mut self,
+        field_name: &str,
+        field_type: Option<&str>,
+    ) -> Result<Value, DnfError> {
         if !self.match_token(&Token::LeftBracket) {
             return Err(self.unexpected("["));
         }
 
-        // Handle empty array
+        // Empty array defaults to an empty string array.
         if self.match_token(&Token::RightBracket) {
-            // Default to empty string array
             return Ok(Value::StringArray(
                 Vec::<Box<str>>::new().into_boxed_slice(),
             ));
         }
 
-        // Parse first element to determine array type
-        let mut elements = vec![self.parse_array_element()?];
-
-        // Parse remaining elements
+        let mut elements = vec![self.parse_array_element(field_type)?];
         while self.match_token(&Token::Comma) {
-            elements.push(self.parse_array_element()?);
+            elements.push(self.parse_array_element(field_type)?);
         }
 
-        // Consume ']'
         if !self.match_token(&Token::RightBracket) {
             return Err(self.unexpected("] or ,"));
         }
@@ -754,6 +785,16 @@ impl<'a> Parser<'a> {
         field_name: &str,
         elements: Vec<(Value, usize)>,
     ) -> Result<Value, DnfError> {
+        // A `null` inside an array is never valid; report it explicitly.
+        if let Some((_, pos)) = elements.iter().find(|(v, _)| matches!(v, Value::None)) {
+            return Err(self.type_mismatch_error(
+                field_name.as_ref(),
+                "string, number, or boolean elements",
+                "null",
+                *pos,
+            ));
+        }
+
         let all_numeric = elements
             .iter()
             .all(|(v, _)| matches!(v, Value::Int(_) | Value::Uint(_) | Value::Float(_)));
@@ -764,15 +805,40 @@ impl<'a> Parser<'a> {
             let any_signed = elements.iter().any(|(v, _)| matches!(v, Value::Int(_)));
 
             if any_float {
-                let floats: Vec<f64> = elements
-                    .into_iter()
-                    .map(|(v, _)| match v {
+                // `as f64` loses precision above 2^53; reject elements that
+                // don't round-trip exactly.
+                let mut floats = Vec::with_capacity(elements.len());
+                for (v, pos) in elements {
+                    let f = match v {
                         Value::Float(f) => f,
-                        Value::Int(i) => i as f64,
-                        Value::Uint(u) => u as f64,
+                        Value::Int(i) => {
+                            let f = i as f64;
+                            if f as i64 != i {
+                                return Err(self.type_mismatch_error(
+                                    field_name.as_ref(),
+                                    "an integer exactly representable as f64 (|i| <= 2^53)",
+                                    format!("integer {i}"),
+                                    pos,
+                                ));
+                            }
+                            f
+                        }
+                        Value::Uint(u) => {
+                            let f = u as f64;
+                            if f as u64 != u {
+                                return Err(self.type_mismatch_error(
+                                    field_name.as_ref(),
+                                    "an integer exactly representable as f64 (u <= 2^53)",
+                                    format!("unsigned integer {u}"),
+                                    pos,
+                                ));
+                            }
+                            f
+                        }
                         _ => unreachable!("all elements are numeric"),
-                    })
-                    .collect();
+                    };
+                    floats.push(f);
+                }
                 return Ok(Value::FloatArray(floats.into_boxed_slice()));
             }
             if any_signed {
@@ -822,18 +888,30 @@ impl<'a> Parser<'a> {
                 )),
             })
             .map(Value::BoolArray),
-            other => Err(self.type_mismatch_error(
-                field_name.as_ref(),
-                "string, number, or boolean elements",
-                array_element_kind(other),
-                first_position,
-            )),
+            other => {
+                // First element is numeric but not all are; anchor the error at
+                // the first non-numeric element, not the valid first one.
+                let (found, position) = elements
+                    .iter()
+                    .find(|(v, _)| !matches!(v, Value::Int(_) | Value::Uint(_) | Value::Float(_)))
+                    .map(|(v, pos)| (array_element_kind(v), *pos))
+                    .unwrap_or((array_element_kind(other), first_position));
+                Err(self.type_mismatch_error(
+                    field_name.as_ref(),
+                    "numeric elements",
+                    found,
+                    position,
+                ))
+            }
         }
     }
 
     /// Parse a single array element (string, number, or boolean), returning it
     /// paired with its source byte offset for later diagnostics.
-    fn parse_array_element(&mut self) -> Result<(Value, usize), DnfError> {
+    fn parse_array_element(
+        &mut self,
+        field_type: Option<&str>,
+    ) -> Result<(Value, usize), DnfError> {
         let position = self.span().start;
         let token = self.advance().ok_or_else(|| self.unexpected_eof())?;
 
@@ -841,20 +919,22 @@ impl<'a> Parser<'a> {
             token,
             position,
             "array element (string, number, or boolean)",
+            field_type,
         )?;
         Ok((value, position))
     }
 
-    /// Helper function to parse scalar values from tokens.
+    /// Parses a scalar [`Value`] from a single token.
     fn scalar_from_token(
         &self,
         token: Token,
         position: usize,
         expected: &str,
+        field_type: Option<&str>,
     ) -> Result<Value, DnfError> {
         match token {
             Token::String(s) => Ok(Value::String(s)),
-            Token::Number(num) => self.parse_numeric_literal(&num, position),
+            Token::Number(num) => self.parse_numeric_literal(&num, position, field_type),
             Token::Boolean(b) => Ok(Value::Bool(b)),
             Token::Null => Ok(Value::None),
             token => Err(self.unexpected_at(expected, token.to_string(), position)),
@@ -1173,60 +1253,95 @@ mod tests {
     // ==================== Category Compatibility Tests ====================
 
     #[test]
-    fn test_parse_cross_numeric_accepted() {
-        // A numeric field accepts any numeric literal, regardless of the literal's
-        // sign or the field's width/signedness — the evaluator compares cross-type.
-        let cases = vec![
-            ("age > -5", "u32", "negative literal on unsigned field"),
-            ("n == 5", "i32", "unsigned literal on signed field"),
-            ("n == 5", "u64", "unsigned literal on unsigned field"),
-            ("n < 10", "f64", "integer literal on float field"),
-            ("n >= 5", "usize", "unsigned literal on usize field"),
-        ];
-
-        for (query, field_type, desc) in cases {
-            let field_name = query.split_whitespace().next().unwrap();
-            let fields = vec![FieldInfo::new(field_name, field_type)];
-            let tokens = tokenize(query, None).unwrap();
-            let parser = Parser::new(tokens, &fields, query.to_string(), None);
-            assert!(
-                parser.parse().is_ok(),
-                "Failed: {} ('{}' on {})",
-                desc,
-                query,
-                field_type
-            );
-        }
-    }
-
-    #[test]
-    fn test_parse_category_mismatch() {
-        // A literal whose category differs from the field's is rejected, on both
-        // the typed path (`>`) and the flexible path (`==`).
-        let cases = vec![
-            ("name == 5", "String", "numeric literal on string field"),
-            ("flag > 1", "bool", "numeric literal on bool field"),
+    fn test_parse_scalar_literal_category_checks() {
+        // A scalar literal parses iff its category is compatible with the field:
+        // numeric fields accept any numeric literal (cross-type), matching
+        // categories parse, `Other`-category fields are lenient, and a
+        // cross-category literal is rejected with a `TypeMismatch`.
+        //
+        // (query, field_type, expect_ok, desc)
+        let cases: Vec<(&str, &str, bool, &str)> = vec![
+            // Numeric fields accept any numeric literal regardless of sign/width.
+            (
+                "age > -5",
+                "u32",
+                true,
+                "negative literal on unsigned field",
+            ),
+            ("n == 5", "i32", true, "unsigned literal on signed field"),
+            ("n == 5", "u64", true, "unsigned literal on unsigned field"),
+            ("n < 10", "f64", true, "integer literal on float field"),
+            ("n >= 5", "usize", true, "unsigned literal on usize field"),
+            // Matching categories parse on the typed path.
+            (
+                "name == \"John\"",
+                "String",
+                true,
+                "matching string literal",
+            ),
+            ("flag == true", "bool", true, "matching bool literal"),
+            ("age > 18", "u32", true, "matching numeric literal"),
+            // `Other`-category fields accept any literal on both paths.
+            ("tag == 5", "MyId", true, "Other field accepts numeric"),
+            ("tag == \"x\"", "MyId", true, "Other field accepts string"),
+            ("tag == true", "MyId", true, "Other field accepts bool"),
+            (
+                "tag > 5",
+                "MyId",
+                true,
+                "Other field accepts numeric on typed path",
+            ),
+            // Cross-category literals are rejected with a TypeMismatch.
+            (
+                "name == 5",
+                "String",
+                false,
+                "numeric literal on string field",
+            ),
+            ("flag > 1", "bool", false, "numeric literal on bool field"),
             (
                 "count == \"x\"",
                 "u32",
+                false,
                 "string literal on numeric field (flexible path)",
+            ),
+            (
+                "name == true",
+                "String",
+                false,
+                "bool literal on string field",
+            ),
+            (
+                "flag == \"yes\"",
+                "bool",
+                false,
+                "string literal on bool field",
+            ),
+            (
+                "age == \"x\"",
+                "u32",
+                false,
+                "string literal on numeric field",
             ),
         ];
 
-        for (query, field_type, desc) in cases {
+        for (query, field_type, expect_ok, desc) in cases {
             let field_name = query.split_whitespace().next().unwrap();
             let fields = vec![FieldInfo::new(field_name, field_type)];
             let tokens = tokenize(query, None).unwrap();
             let parser = Parser::new(tokens, &fields, query.to_string(), None);
             let result = parser.parse();
-            assert!(
-                matches!(result, Err(DnfError::TypeMismatch { .. })),
-                "Failed: {} ('{}' on {}), got: {:?}",
-                desc,
-                query,
-                field_type,
-                result
+            assert_eq!(
+                result.is_ok(),
+                expect_ok,
+                "Failed: {desc} ('{query}' on {field_type}), got: {result:?}"
             );
+            if !expect_ok {
+                assert!(
+                    matches!(result, Err(DnfError::TypeMismatch { .. })),
+                    "Failed: {desc} — expected TypeMismatch, got {result:?}"
+                );
+            }
         }
     }
 
@@ -1235,39 +1350,35 @@ mod tests {
         // On the typed path (comparison operators), `null` is accepted only for
         // `Option<T>`; a non-`Option` field rejects it with a `TypeMismatch` whose
         // `actual` is "null". (Flexible operators like `==` skip this check.)
-        let ok_cases = vec![
-            ("nick > null", "Option<String>"),
-            ("age > null", "Option<u32>"),
+        //
+        // (query, field_type, expect_ok, desc)
+        let cases: Vec<(&str, &str, bool, &str)> = vec![
+            (
+                "nick > null",
+                "Option<String>",
+                true,
+                "null on Option<String>",
+            ),
+            ("age > null", "Option<u32>", true, "null on Option<u32>"),
+            ("name > null", "String", false, "null rejected on String"),
+            ("age > null", "u32", false, "null rejected on u32"),
         ];
-        for (query, field_type) in ok_cases {
-            let field_name = query.split_whitespace().next().unwrap();
-            let fields = vec![FieldInfo::new(field_name, field_type)];
-            let tokens = tokenize(query, None).unwrap();
-            let parser = Parser::new(tokens, &fields, query.to_string(), None);
-            assert!(
-                parser.parse().is_ok(),
-                "null should parse on {}: '{}'",
-                field_type,
-                query
-            );
-        }
-
-        let err_cases = vec![("name > null", "String"), ("age > null", "u32")];
-        for (query, field_type) in err_cases {
+        for (query, field_type, expect_ok, desc) in cases {
             let field_name = query.split_whitespace().next().unwrap();
             let fields = vec![FieldInfo::new(field_name, field_type)];
             let tokens = tokenize(query, None).unwrap();
             let parser = Parser::new(tokens, &fields, query.to_string(), None);
             let result = parser.parse();
-            assert!(
-                matches!(
-                    &result,
-                    Err(DnfError::TypeMismatch { actual, .. }) if actual.as_ref() == "null"
-                ),
-                "null should be rejected on non-Option {}: got {:?}",
-                field_type,
-                result
-            );
+            assert_eq!(result.is_ok(), expect_ok, "Failed: {desc}");
+            if !expect_ok {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(DnfError::TypeMismatch { actual, .. }) if actual.as_ref() == "null"
+                    ),
+                    "Failed: {desc} — expected TypeMismatch with actual \"null\", got {result:?}"
+                );
+            }
         }
     }
 
@@ -1306,50 +1417,6 @@ mod tests {
                     Value::None
                 ),
                 "'{}' should yield Value::None",
-                query
-            );
-        }
-    }
-
-    #[test]
-    fn test_parse_other_type_is_lenient() {
-        // A field whose type is not recognized as numeric/string/bool falls into
-        // `Category::Other` and accepts any literal category, on both the typed
-        // (`>`) and flexible (`==`) paths.
-        let cases = vec![
-            ("tag == 5", "MyId"),
-            ("tag == \"x\"", "MyId"),
-            ("tag == true", "MyId"),
-            ("tag > 5", "MyId"),
-        ];
-        for (query, field_type) in cases {
-            let fields = vec![FieldInfo::new("tag", field_type)];
-            let tokens = tokenize(query, None).unwrap();
-            let parser = Parser::new(tokens, &fields, query.to_string(), None);
-            assert!(
-                parser.parse().is_ok(),
-                "Other-category field should accept any literal: '{}'",
-                query
-            );
-        }
-    }
-
-    #[test]
-    fn test_parse_scalar_happy_paths() {
-        // A literal whose category matches the field parses on the typed path.
-        let cases = vec![
-            ("name == \"John\"", "String"),
-            ("flag == true", "bool"),
-            ("age > 18", "u32"),
-        ];
-        for (query, field_type) in cases {
-            let field_name = query.split_whitespace().next().unwrap();
-            let fields = vec![FieldInfo::new(field_name, field_type)];
-            let tokens = tokenize(query, None).unwrap();
-            let parser = Parser::new(tokens, &fields, query.to_string(), None);
-            assert!(
-                parser.parse().is_ok(),
-                "matching literal should parse: '{}'",
                 query
             );
         }
@@ -1463,31 +1530,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_bool_string_cross_category_rejected() {
-        // Cross-category literals are rejected on the typed path in both
-        // directions for bool and string fields.
-        let cases = vec![
-            ("name == true", "String", "bool literal on string field"),
-            ("flag == \"yes\"", "bool", "string literal on bool field"),
-            ("age == \"x\"", "u32", "string literal on numeric field"),
-        ];
-        for (query, field_type, desc) in cases {
-            let field_name = query.split_whitespace().next().unwrap();
-            let fields = vec![FieldInfo::new(field_name, field_type)];
-            let tokens = tokenize(query, None).unwrap();
-            let parser = Parser::new(tokens, &fields, query.to_string(), None);
-            let result = parser.parse();
-            assert!(
-                matches!(result, Err(DnfError::TypeMismatch { .. })),
-                "Failed: {} ('{}'), got: {:?}",
-                desc,
-                query,
-                result
-            );
-        }
-    }
-
-    #[test]
     fn test_parse_exponent_literals() {
         // Exponent literals parse as floats on a float field.
         let cases = vec![
@@ -1510,6 +1552,325 @@ mod tests {
                 desc,
                 query,
                 value
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_non_finite_float_literal_rejected() {
+        // `f64::from_str` turns overflow into `±inf`; the parser must reject
+        // that instead of building an always-true/false comparison.
+        let cases = [
+            ("x == 1e999", "positive overflow"),
+            ("x == -1e999", "negative overflow"),
+        ];
+
+        for (query, desc) in cases {
+            let fields = vec![FieldInfo::new("x", "f64")];
+            let tokens = tokenize(query, None).unwrap();
+            let parser = Parser::new(tokens, &fields, query.to_string(), None);
+            let err = parser.parse().expect_err(desc);
+            assert!(
+                matches!(err, DnfError::InvalidNumber { .. }),
+                "{} should be InvalidNumber, got: {:?}",
+                desc,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_underflow_float_literal_rejected() {
+        // `f64::from_str` turns a non-zero literal that underflowed to zero
+        // into an exact `0.0`; the parser must reject that instead of silently
+        // building `x == 0.0`.
+        let cases = [
+            ("x == 1e-999", "positive underflow"),
+            ("x == -1e-999", "negative underflow"),
+            ("x == 1.5e-9999", "fractional mantissa underflow"),
+        ];
+
+        for (query, desc) in cases {
+            let fields = vec![FieldInfo::new("x", "f64")];
+            let tokens = tokenize(query, None).unwrap();
+            let parser = Parser::new(tokens, &fields, query.to_string(), None);
+            let err = parser.parse().expect_err(desc);
+            assert!(
+                matches!(err, DnfError::InvalidNumber { .. }),
+                "{} should be InvalidNumber, got: {:?}",
+                desc,
+                err
+            );
+        }
+
+        // Literal zero (and an exponent-only zero) remains valid.
+        let ok_cases = [
+            ("x == 0.0", "explicit zero"),
+            ("x == 0.0e-999", "exponent-only zero"),
+        ];
+        for (query, desc) in ok_cases {
+            let fields = vec![FieldInfo::new("x", "f64")];
+            let tokens = tokenize(query, None).unwrap();
+            let parser = Parser::new(tokens, &fields, query.to_string(), None);
+            let parsed = parser
+                .parse()
+                .unwrap_or_else(|e| panic!("Failed to parse '{}' ({}): {:?}", query, desc, e));
+            let value = parsed.conjunctions()[0].conditions()[0].value();
+            assert!(
+                matches!(value, Value::Float(f) if *f == 0.0),
+                "{}: expected Float(0.0), got: {:?}",
+                desc,
+                value
+            );
+        }
+
+        // A literal small but representable as a subnormal is kept as-is.
+        let fields = vec![FieldInfo::new("x", "f64")];
+        let tokens = tokenize("x == 1e-320", None).unwrap();
+        let parser = Parser::new(tokens, &fields, "x == 1e-320".to_string(), None);
+        let parsed = parser.parse().unwrap();
+        let value = parsed.conjunctions()[0].conditions()[0].value();
+        match value {
+            Value::Float(f) => assert!(
+                *f > 0.0 && *f < 1e-300,
+                "expected a small subnormal, got {f}"
+            ),
+            other => panic!("expected Float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_integer_literal_overflow_on_numeric_field_falls_back_to_float() {
+        // A literal beyond u64/i64 range must not be rejected on a numeric
+        // field: fall back to f64 so the comparison stays meaningful.
+        let cases = [
+            ("x == 99999999999999999999", "positive overflow"),
+            ("x == -99999999999999999999", "negative overflow"),
+        ];
+        for (query, desc) in cases {
+            let fields = vec![FieldInfo::new("x", "f64")];
+            let tokens = tokenize(query, None).unwrap();
+            let parser = Parser::new(tokens, &fields, query.to_string(), None);
+            let parsed = parser
+                .parse()
+                .unwrap_or_else(|e| panic!("Failed to parse '{}': {:?}", query, e));
+            let value = parsed.conjunctions()[0].conditions()[0].value();
+            match value {
+                Value::Float(f) => {
+                    assert!(f.is_finite(), "{}: expected a finite float, got {f}", desc)
+                }
+                other => panic!("{}: expected Float, got {:?}", desc, other),
+            }
+        }
+
+        // The fallback applies equally to a u64-category field (the category
+        // is numeric), and the parsed value is finite and close to the literal.
+        let fields = vec![FieldInfo::new("x", "u64")];
+        let tokens = tokenize("x == 99999999999999999999", None).unwrap();
+        let parser = Parser::new(
+            tokens,
+            &fields,
+            "x == 99999999999999999999".to_string(),
+            None,
+        );
+        let parsed = parser.parse().unwrap();
+        let value = parsed.conjunctions()[0].conditions()[0].value();
+        match value {
+            Value::Float(f) => assert!((*f - 1e20).abs() < 1e15, "got {f}"),
+            other => panic!("expected Float, got {:?}", other),
+        }
+
+        // On a non-numeric field the numeric literal is still a category error
+        // (never reaching the overflow fallback).
+        let fields = vec![FieldInfo::new("name", "String")];
+        let tokens = tokenize("name == 99999999999999999999", None).unwrap();
+        let parser = Parser::new(
+            tokens,
+            &fields,
+            "name == 99999999999999999999".to_string(),
+            None,
+        );
+        assert!(parser.parse().is_err());
+
+        // A literal in range stays an integer.
+        let fields = vec![FieldInfo::new("x", "f64")];
+        let tokens = tokenize("x == 42", None).unwrap();
+        let parser = Parser::new(tokens, &fields, "x == 42".to_string(), None);
+        let parsed = parser.parse().unwrap();
+        let value = parsed.conjunctions()[0].conditions()[0].value();
+        assert!(matches!(value, Value::Uint(42)), "got {:?}", value);
+    }
+
+    #[test]
+    fn test_mixed_array_with_unexact_integer_rejected() {
+        // Mixed int/float arrays widen integer elements via `as f64`, which is
+        // lossy above 2^53. Like the i64 guard, the coercion must reject an
+        // integer that cannot be represented exactly instead of silently
+        // rounding it.
+        let fields = vec![FieldInfo::new("id", "u64")];
+        for query in [
+            "id BETWEEN [0.0, 9007199254740993]",
+            // 1 >= 2^53 + 1 exactly at the boundary: rejected
+            "id BETWEEN [0.0, 18014398509481987]",
+        ] {
+            let tokens = tokenize(query, None).unwrap();
+            let parser = Parser::new(tokens, &fields, query.to_string(), None);
+            let err = parser.parse().expect_err(query);
+            assert!(
+                matches!(err, DnfError::TypeMismatch { .. }),
+                "'{}' should be TypeMismatch, got: {:?}",
+                query,
+                err
+            );
+        }
+
+        // A plain mixed array with an unrepresentable integer is rejected too.
+        let tokens = tokenize("id IN [1, 9007199254740993, 2.5]", None).unwrap();
+        let parser = Parser::new(
+            tokens,
+            &fields,
+            "id IN [1, 9007199254740993, 2.5]".to_string(),
+            None,
+        );
+        let err = parser.parse().expect_err("mixed array");
+        assert!(
+            matches!(err, DnfError::TypeMismatch { .. }),
+            "expected TypeMismatch, got: {:?}",
+            err
+        );
+
+        // 2^53 itself is exactly representable and parses unchanged.
+        let tokens = tokenize("id BETWEEN [0.0, 9007199254740992]", None).unwrap();
+        let parser = Parser::new(
+            tokens,
+            &fields,
+            "id BETWEEN [0.0, 9007199254740992]".to_string(),
+            None,
+        );
+        let parsed = parser.parse().unwrap();
+        let value = parsed.conjunctions()[0].conditions()[0].value();
+        match value {
+            Value::FloatArray(bounds) => assert!(
+                matches!(bounds.len(), 2) && bounds[1] == 9007199254740992.0,
+                "unexpected bounds: {:?}",
+                bounds
+            ),
+            other => panic!("expected FloatArray, got {:?}", other),
+        }
+
+        // Ordinary mixed arrays (no precision issue) keep working.
+        let tokens = tokenize("id IN [1, 2.5]", None).unwrap();
+        let parser = Parser::new(tokens, &fields, "id IN [1, 2.5]".to_string(), None);
+        let parsed = parser.parse().unwrap();
+        let value = parsed.conjunctions()[0].conditions()[0].value();
+        assert!(matches!(value, Value::FloatArray(_)), "got {:?}", value);
+    }
+
+    #[test]
+    fn test_cross_type_scalar_string_ops() {
+        // String-ish operators (CONTAINS / STARTS WITH / ENDS WITH, and their
+        // negations) resolve both sides via `as_comparable_str`, so eval supports
+        // a string needle on a numeric field and a numeric needle on a string
+        // field. The parser must not reject these; a leading-zero needle keeps
+        // its meaning (`zipcode STARTS WITH "90"` is not `STARTS WITH 90`).
+        let fields = vec![
+            FieldInfo::new("name", "String"),
+            FieldInfo::new("zipcode", "u32"),
+        ];
+        // (query, expected check) — string needles on a numeric field parse
+        // as strings (leading zero preserved); numeric needles on a string
+        // field parse as ints.
+        for query in [
+            r#"zipcode STARTS WITH "90""#,
+            r#"zipcode CONTAINS "1""#,
+            r#"zipcode ENDS WITH "32""#,
+            r#"zipcode NOT STARTS WITH "00""#,
+        ] {
+            let tokens = tokenize(query, None).unwrap();
+            let parser = Parser::new(tokens, &fields, query.to_string(), None);
+            let parsed = parser
+                .parse()
+                .unwrap_or_else(|e| panic!("Failed to parse '{}': {:?}", query, e));
+            let value = parsed.conjunctions()[0].conditions()[0].value();
+            assert!(
+                matches!(value, Value::String(_)),
+                "'{}': expected a String needle, got {:?}",
+                query,
+                value
+            );
+        }
+        for query in [r#"name CONTAINS 5"#, r#"name STARTS WITH 42"#] {
+            let tokens = tokenize(query, None).unwrap();
+            let parser = Parser::new(tokens, &fields, query.to_string(), None);
+            let parsed = parser
+                .parse()
+                .unwrap_or_else(|e| panic!("Failed to parse '{}': {:?}", query, e));
+            let value = parsed.conjunctions()[0].conditions()[0].value();
+            assert!(
+                matches!(value, Value::Int(_) | Value::Uint(_)),
+                "'{}': expected an Int/Uint needle, got {:?}",
+                query,
+                value
+            );
+        }
+
+        // Quoted needle preserves the leading zero; unquoted 90 stays a number.
+        let tokens = tokenize(r#"zipcode STARTS WITH "90""#, None).unwrap();
+        let parser = Parser::new(
+            tokens,
+            &fields,
+            r#"zipcode STARTS WITH "90""#.to_string(),
+            None,
+        );
+        let parsed = parser.parse().unwrap();
+        let value = parsed.conjunctions()[0].conditions()[0].value();
+        assert_eq!(value, &Value::String("90".into()));
+
+        // The string field keeps its cross-type numeric needle (eval compares
+        // `name.as_str()` against the needle's string repr).
+        let tokens = tokenize(r#"name CONTAINS 5"#, None).unwrap();
+        let parser = Parser::new(tokens, &fields, r#"name CONTAINS 5"#.to_string(), None);
+        let parsed = parser.parse().unwrap();
+        let value = parsed.conjunctions()[0].conditions()[0].value();
+        assert!(
+            matches!(value, Value::Int(5) | Value::Uint(5)),
+            "got {:?}",
+            value
+        );
+
+        // == / != stay strict: a string literal on a numeric field is still a
+        // category error (eval would compare `zipcode`'s string repr against the
+        // needle, a much looser match the parser deliberately refuses).
+        let tokens = tokenize(r#"zipcode == "90""#, None).unwrap();
+        let parser = Parser::new(tokens, &fields, r#"zipcode == "90""#.to_string(), None);
+        let err = parser.parse().expect_err("string literal on numeric field");
+        assert!(
+            matches!(err, DnfError::TypeMismatch { .. }),
+            "expected TypeMismatch, got: {:?}",
+            err
+        );
+
+        // Arrays on scalar fields are rejected for both the typed and flexible
+        // paths (arrays belong to IN / ANY OF / ALL OF).
+        for (query, field) in [
+            (r#"name == ["a","b"]"#, "String"),
+            (r#"zipcode == [1, 2]"#, "u32"),
+            (r#"name > ["a"]"#, "String"),
+            (r#"age > [1, 2]"#, "i64"),
+        ] {
+            let fields = vec![
+                FieldInfo::new("name", field),
+                FieldInfo::new("zipcode", "u32"),
+                FieldInfo::new("age", "i64"),
+            ];
+            let tokens = tokenize(query, None).unwrap();
+            let parser = Parser::new(tokens, &fields, query.to_string(), None);
+            let err = parser.parse().expect_err(query);
+            assert!(
+                matches!(err, DnfError::UnexpectedToken { .. }),
+                "'{}' should be UnexpectedToken, got: {:?}",
+                query,
+                err
             );
         }
     }
@@ -2414,8 +2775,8 @@ mod tests {
     fn test_parse_custom_operators() {
         // A registered custom operator tokenizes to `CustomOp` and parses to an
         // `Op::custom`; one additionally listed as novalue takes no operand.
-        let custom_ops = vec!["IS_SIMILAR".to_string(), "IS_VALID".to_string()];
-        let novalue_ops = vec!["IS_VALID".to_string()];
+        let custom_ops = vec!["IS_SIMILAR", "IS_VALID"];
+        let novalue_ops = vec!["IS_VALID"];
         let fields = vec![FieldInfo::new("name", "String")];
 
         // (query, expected value variant check)
@@ -2457,23 +2818,25 @@ mod tests {
     fn test_parse_custom_operator_operand_cross_category() {
         // Custom operand semantics are user-defined, so the operand's category
         // is not checked against the field's type.
-        let custom_ops = vec!["FUZZY".to_string()];
+        let custom_ops = vec!["FUZZY"];
         let fields = vec![
             FieldInfo::new("name", "String"),
             FieldInfo::new("active", "bool"),
         ];
 
-        for query in [
-            "name FUZZY 5",
-            "name NOT FUZZY 5",
-            "active FUZZY 5",
-            "active NOT FUZZY 5",
-        ] {
+        // (query, desc) — all expected to parse regardless of operand category.
+        let cases: Vec<(&str, &str)> = vec![
+            ("name FUZZY 5", "number operand on string field"),
+            ("name NOT FUZZY 5", "negated number operand on string field"),
+            ("active FUZZY 5", "number operand on bool field"),
+            ("active NOT FUZZY 5", "negated number operand on bool field"),
+        ];
+        for (query, desc) in cases {
             let tokens = tokenize(query, Some(&custom_ops)).unwrap();
             let parser = Parser::new(tokens, &fields, query.to_string(), None);
             parser
                 .parse()
-                .unwrap_or_else(|e| panic!("'{}' should parse: {:?}", query, e));
+                .unwrap_or_else(|e| panic!("Failed: {desc} — '{query}' should parse: {e:?}"));
         }
     }
 
@@ -2482,8 +2845,8 @@ mod tests {
         // Covers the two text-syntax fixes for custom operators:
         //   (a) a custom op whose name collides with a reserved keyword, and
         //   (b) a `NOT`-prefixed custom op (negated form).
-        let custom_ops = vec!["BETWEEN".to_string(), "IS_ADULT".to_string()];
-        let novalue_ops = vec!["IS_ADULT".to_string()];
+        let custom_ops = vec!["BETWEEN", "IS_ADULT"];
+        let novalue_ops = vec!["IS_ADULT"];
         let fields = vec![FieldInfo::new("age", "u32")];
 
         // (query, expected name, expected inverse flag, description)
@@ -2630,6 +2993,13 @@ mod tests {
                 16, // the `"x"`
                 "x",
                 "string among boolean elements",
+            ),
+            (
+                r#"tags IN [1, "x"]"#,
+                "String",
+                12, // the `"x"`, not the valid `1`
+                "x",
+                "string among numeric elements",
             ),
         ];
 

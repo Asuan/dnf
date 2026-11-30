@@ -1,10 +1,12 @@
+use std::borrow::Cow;
 use thiserror::Error;
 
-/// Renders an optional position as ` at position N`, or empty when `None`.
-fn position_suffix(position: Option<usize>) -> String {
+/// Renders an optional position as ` at position N`, or an empty borrowed
+/// string when `None` (no allocation on the evaluation-time path).
+fn position_suffix(position: Option<usize>) -> Cow<'static, str> {
     position
-        .map(|p| format!(" at position {p}"))
-        .unwrap_or_default()
+        .map(|p| Cow::Owned(format!(" at position {p}")))
+        .unwrap_or(Cow::Borrowed(""))
 }
 
 /// Renders ` at position N near `…`` for parser-error Display strings.
@@ -19,34 +21,31 @@ fn format_location(position: usize, input: &str) -> String {
 
 /// Renders the location of a [`DnfError::TypeMismatch`] for Display.
 ///
-/// When the source query is known (a parse-time error), the offending spot is
-/// reported SQL-style as ` near `…`` rather than a bare byte offset, which is
-/// easier to act on and robust to small position-bookkeeping slips. Falls back
-/// to ` at position N` (or nothing) when the query text is unavailable, as for
+/// With the source query known (parse-time), reports the spot SQL-style as
+/// ` near `…``. Otherwise falls back to ` at position N` (or nothing), as for
 /// evaluation-time mismatches.
 #[cfg(feature = "parser")]
-fn near_suffix(position: Option<usize>, input: Option<&str>) -> String {
+fn near_suffix(position: Option<usize>, input: Option<&str>) -> Cow<'static, str> {
     match (position, input) {
-        (Some(pos), Some(src)) => format!(" near `{}`", get_context(src, pos)),
+        (Some(pos), Some(src)) => Cow::Owned(format!(" near `{}`", get_context(src, pos))),
         _ => position_suffix(position),
     }
 }
 
-/// Without the `parser` feature there is no query text to quote, so the location
-/// degrades to ` at position N` (or nothing).
+/// Renders the location as ` at position N` (or nothing); no query text to quote
+/// without the `parser` feature.
 #[cfg(not(feature = "parser"))]
-fn near_suffix(position: Option<usize>, _input: Option<&str>) -> String {
+fn near_suffix(position: Option<usize>, _input: Option<&str>) -> Cow<'static, str> {
     position_suffix(position)
 }
 
-/// Extracts a ~40-char snippet around `position` (with ellipses when
-/// truncated) for human-readable parser-error context.
+/// Extracts a ~40-char snippet around `position`, with ellipses when truncated.
 #[cfg(feature = "parser")]
 fn get_context(input: &str, position: usize) -> String {
     let len = input.len();
 
-    // `position` is a byte offset; clamp it and snap the ±20-byte window to
-    // char boundaries so slicing never splits a multi-byte code point.
+    // Clamp the byte offset and snap the ±20-byte window to char boundaries so
+    // slicing never splits a code point.
     let pos = position.min(len);
     let mut start = pos.saturating_sub(20);
     while start < pos && !input.is_char_boundary(start) {
@@ -70,9 +69,9 @@ fn get_context(input: &str, position: usize) -> String {
 
 /// The error type returned by all fallible DNF operations.
 ///
-/// Covers builder/evaluation errors (unknown fields, type mismatches,
-/// unregistered custom operators, invalid map targets) and, when the
-/// `parser` feature is enabled, parser errors (lexer and grammar failures).
+/// Covers builder/evaluation errors (unknown fields, type mismatches, unregistered
+/// custom operators, invalid map targets) and, with the `parser` feature, parser
+/// errors.
 ///
 /// # Examples
 ///
@@ -94,10 +93,9 @@ fn get_context(input: &str, position: usize) -> String {
 pub enum DnfError {
     /// A value's type does not match what the field or operator expected.
     ///
-    /// `position` is `Some` for parse-time errors (offset into the query
-    /// string) and `None` for evaluation-time errors. When `input` is also
-    /// present the message points at the offending text SQL-style
-    /// (`… near `[1, "x"]``) instead of quoting the bare offset.
+    /// `position` is `Some` for parse-time errors and `None` for evaluation-time
+    /// ones. When `input` is also present the message points at the offending text
+    /// SQL-style (`… near `[1, "x"]``).
     #[error(
         "Type mismatch for field '{field}': expected {expected}, got {actual}{}",
         near_suffix(*position, input.as_deref())
@@ -111,17 +109,9 @@ pub enum DnfError {
         actual: Box<str>,
         /// Byte offset into the source query, when known.
         position: Option<usize>,
-        /// The original query string, kept so the Display can quote a ` near `…``
-        /// snippet. `Some` for parse-time errors; `None` otherwise.
+        /// The original query string, for the ` near `…`` snippet. `Some` for
+        /// parse-time errors; `None` otherwise.
         input: Option<Box<str>>,
-    },
-    /// The operator is not valid for the field's type.
-    #[error("Invalid operator '{operator}' for field '{field}'")]
-    InvalidOp {
-        /// The field on which the operator was applied.
-        field: Box<str>,
-        /// The display form of the offending operator.
-        operator: Box<str>,
     },
     /// A query references a field name that does not exist on the target type.
     #[error("Unknown field '{field_name}'{}", position_suffix(*position))]
@@ -130,8 +120,7 @@ pub enum DnfError {
         field_name: Box<str>,
         /// Byte offset of the field name in the source query, when known.
         ///
-        /// `Some` for parse-time errors; `None` for builder/evaluation-time
-        /// errors that have no source position.
+        /// `Some` for parse-time errors; `None` for builder/evaluation-time ones.
         position: Option<usize>,
     },
     /// A map-targeted value (such as
@@ -143,16 +132,20 @@ pub enum DnfError {
         /// The actual kind of the field.
         field_kind: crate::FieldKind,
     },
-    /// A query uses a custom operator that has not been registered on the
-    /// query's [`OpRegistry`](crate::OpRegistry).
+    /// A map field was queried without a map target (a whole map cannot equal a scalar).
+    #[error("Map field '{field_name}' requires a map target (@keys, @values, or [\"key\"])")]
+    MissingMapTarget {
+        /// The name of the map field that lacked a target.
+        field_name: Box<str>,
+    },
+    /// A query uses a custom operator not registered on its [`OpRegistry`](crate::OpRegistry).
     #[error("Custom operator '{operator_name}' is not registered in the operator registry")]
     UnregisteredCustomOp {
         /// The name of the unregistered operator.
         operator_name: Box<str>,
     },
 
-    // ---- Parser errors (feature = "parser"). Lexer and grammar failures
-    // raised while tokenizing/parsing a query string. ----
+    // ---- Parser errors (feature = "parser"): lexer and grammar failures. ----
     /// The parser encountered a token that did not match the grammar.
     #[cfg(feature = "parser")]
     #[error("Expected {expected}, found {found}{}", format_location(*position, input))]
@@ -347,5 +340,37 @@ mod parser_error_tests {
                 context
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod evaluation_display_tests {
+    use super::*;
+
+    /// Regression test for the `Cow`-returning suffix path: evaluation-time
+    /// errors (`position: None`) must render with no trailing position text,
+    /// with no empty artifact, on either suffix helper.
+    #[test]
+    fn test_position_suffix_none_renders_nothing() {
+        assert_eq!(position_suffix(None), "");
+        assert_eq!(position_suffix(Some(7)), " at position 7");
+
+        let err = DnfError::UnknownField {
+            field_name: "nonexistent".into(),
+            position: None,
+        };
+        assert_eq!(err.to_string(), "Unknown field 'nonexistent'");
+
+        let err = DnfError::TypeMismatch {
+            field: "age".into(),
+            expected: "u32".into(),
+            actual: "String".into(),
+            position: None,
+            input: None,
+        };
+        assert_eq!(
+            err.to_string(),
+            "Type mismatch for field 'age': expected u32, got String"
+        );
     }
 }

@@ -1,7 +1,7 @@
 use crate::{DnfEvaluable, Op, OpRegistry, Value};
 use std::fmt;
 
-/// Merges another query's parts into the caller using `OR`-combination semantics.
+/// Merges another query's parts into the caller with `OR` semantics.
 ///
 /// Shared by [`DnfQuery::merge`] and [`crate::QueryBuilder::or_query`].
 pub(crate) fn merge_into(
@@ -23,8 +23,8 @@ pub(crate) fn merge_into(
 
 /// Represents a single `field operator value` test in a DNF query.
 ///
-/// Conditions are the leaves of a query: a [`Conjunction`] is an `AND` of
-/// conditions, and a [`DnfQuery`] is an `OR` of conjunctions.
+/// Conditions are the leaves: a [`Conjunction`] is an `AND` of conditions, and a
+/// [`DnfQuery`] is an `OR` of conjunctions.
 ///
 /// # Examples
 ///
@@ -47,10 +47,9 @@ pub struct Condition {
     value: Value,
     /// Whether this is a value-less custom operator (e.g. `age IS_ADULT`).
     ///
-    /// The authority is the [`OpRegistry`]'s `novalue` flag: the parser sets
-    /// this from the registered operator set, and [`crate::QueryBuilder::build`]
-    /// resolves it against the attached registry. [`Display`](fmt::Display) uses
-    /// it to omit the value operand so the output round-trips.
+    /// Set from the [`OpRegistry`]'s `novalue` flag by the parser and by
+    /// [`crate::QueryBuilder::build`]. [`Display`](fmt::Display) uses it to omit
+    /// the value operand so the output round-trips.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
     novalue: bool,
 }
@@ -75,8 +74,7 @@ impl Condition {
     }
 
     #[cfg(feature = "parser")]
-    /// Marks this condition as value-less and returns it, for chaining after
-    /// [`new`](Self::new).
+    /// Marks this condition as value-less and returns it, for chaining after [`new`](Self::new).
     pub(crate) fn with_novalue(mut self, v: bool) -> Condition {
         self.novalue = v;
         self
@@ -99,9 +97,8 @@ impl Condition {
 
     /// Evaluates the condition against a single target.
     ///
-    /// Returns whatever [`DnfEvaluable::evaluate_field`] returns. Custom
-    /// operators are *not* dispatched here — call
-    /// [`DnfQuery::evaluate`] for that.
+    /// Returns whatever [`DnfEvaluable::evaluate_field`] returns. Custom operators
+    /// are *not* dispatched here — call [`DnfQuery::evaluate`] for that.
     ///
     /// # Examples
     ///
@@ -127,8 +124,7 @@ impl Condition {
 
 impl fmt::Display for Condition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Value-less custom ops carry no operand; emit just `field op` (no
-        // trailing `null`) so the output round-trips through the parser.
+        // Value-less custom ops emit just `field op` so the output round-trips.
         if self.novalue {
             write!(f, "{} {}", self.field_name, self.operator)
         } else {
@@ -139,8 +135,8 @@ impl fmt::Display for Condition {
 
 /// An `AND` of [`Condition`]s — one clause inside a [`DnfQuery`].
 ///
-/// Construct conjunctions through [`DnfQuery::builder`]; the public surface
-/// here exists for inspection and serialization.
+/// Construct through [`DnfQuery::builder`]; this surface is for inspection and
+/// serialization.
 ///
 /// # Examples
 ///
@@ -173,9 +169,7 @@ impl Conjunction {
     /// Evaluates the conjunction against a target.
     ///
     /// Returns `true` if every condition matches. An empty conjunction is
-    /// vacuously `true`; the builder filters those out, so a `true` result here
-    /// only happens for an empty conjunction created by deserialization or by
-    /// internal APIs.
+    /// vacuously `true`, so a query built with `.or(|c| c)` evaluates to `true`.
     ///
     /// # Examples
     ///
@@ -192,15 +186,33 @@ impl Conjunction {
     /// assert!(query.conjunctions()[0].evaluate(&user));
     /// ```
     pub fn evaluate<T: DnfEvaluable>(&self, target: &T) -> bool {
-        if self.conditions.is_empty() {
-            return true;
-        }
-        self.conditions
-            .iter()
-            .all(|condition| condition.evaluate(target))
+        self.evaluate_with(target, |_| None)
     }
 
-    /// Validates every condition in this conjunction against `T`'s fields and the custom-op predicate.
+    /// Evaluates the conjunction, delegating custom conditions to `resolve`.
+    ///
+    /// `resolve` returns `Some(result)` for a custom condition that can be
+    /// evaluated, or `None` to make that condition false (for example, an
+    /// unregistered operator or a missing field). Built-in conditions always use
+    /// [`Condition::evaluate`].
+    ///
+    /// An empty conjunction is vacuously `true`; this is the single place that
+    /// defines that behaviour.
+    pub(crate) fn evaluate_with<T, F>(&self, target: &T, mut resolve: F) -> bool
+    where
+        T: DnfEvaluable,
+        F: FnMut(&Condition) -> Option<bool>,
+    {
+        self.conditions.iter().all(|condition| {
+            if condition.operator().is_custom() {
+                resolve(condition).unwrap_or(false)
+            } else {
+                condition.evaluate(target)
+            }
+        })
+    }
+
+    /// Validates every condition against `T`'s fields and the custom-op predicate.
     pub(crate) fn validate<T: DnfEvaluable>(
         &self,
         has_custom_op: &impl Fn(&str) -> bool,
@@ -232,6 +244,14 @@ impl Conjunction {
                     field_kind,
                 });
             }
+
+            // A map needs a target; comparing a whole map to a scalar is
+            // meaningless. Value-less custom ops (e.g. `map IS_EMPTY`) are exempt.
+            if field_kind == FieldKind::Map && !value.is_map_targeted() && !cond.novalue {
+                return Err(crate::DnfError::MissingMapTarget {
+                    field_name: field_name.into(),
+                });
+            }
         }
         Ok(())
     }
@@ -243,8 +263,7 @@ impl Conjunction {
 
     /// Returns `true` if this conjunction has no conditions.
     ///
-    /// An empty conjunction is vacuously satisfied — see
-    /// [`evaluate`](Self::evaluate).
+    /// An empty conjunction is vacuously satisfied — see [`evaluate`](Self::evaluate).
     pub fn is_empty(&self) -> bool {
         self.conditions.is_empty()
     }
@@ -253,17 +272,23 @@ impl Conjunction {
 impl fmt::Display for Conjunction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.conditions.is_empty() {
-            write!(f, "true")
-        } else {
-            let conditions: Vec<String> = self.conditions.iter().map(|c| c.to_string()).collect();
-            write!(f, "({})", conditions.join(" AND "))
+            return f.write_str("true");
         }
+        f.write_str("(")?;
+        let mut conditions = self.conditions.iter();
+        if let Some(first) = conditions.next() {
+            write!(f, "{}", first)?;
+            for condition in conditions {
+                write!(f, " AND {}", condition)?;
+            }
+        }
+        f.write_str(")")
     }
 }
 
 /// A query in disjunctive normal form: an `OR` of [`Conjunction`]s.
 ///
-/// Construct with [`DnfQuery::builder`] or, with the `parser` feature, with
+/// Construct with [`DnfQuery::builder`] or, with the `parser` feature,
 /// [`DnfQuery::parse`](crate::DnfQuery::parse).
 ///
 /// # Examples
@@ -286,15 +311,16 @@ impl fmt::Display for Conjunction {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DnfQuery {
     conjunctions: Vec<Conjunction>,
+    // Registries hold closures and are not serialized; custom conditions
+    // evaluate to false after deserialization until the registry is re-attached.
     #[cfg_attr(feature = "serde", serde(skip))]
     custom_ops: Option<OpRegistry>,
 }
 
 impl PartialEq for DnfQuery {
     fn eq(&self, other: &Self) -> bool {
-        // custom_ops holds function pointers, which have no equality.
-        // Compare the registered name sets so a missing registration is
-        // not silently treated as equal.
+        // Equality is shape-only: `custom_ops` holds function pointers, which
+        // have no equality, so compare only the registered name sets.
         if self.conjunctions != other.conjunctions {
             return false;
         }
@@ -318,9 +344,9 @@ impl DnfQuery {
         }
     }
 
-    /// Attaches `registry` and resolves each custom condition's `novalue` flag
-    /// from it, so [`Display`](fmt::Display) renders value-less operators
-    /// without a trailing operand.
+    /// Attaches `registry` and resolves each custom condition's `novalue` flag from
+    /// it, so [`Display`](fmt::Display) renders value-less operators without an
+    /// operand.
     pub(crate) fn set_custom_ops(mut self, registry: OpRegistry) -> Self {
         for conjunction in &mut self.conjunctions {
             for condition in &mut conjunction.conditions {
@@ -354,9 +380,23 @@ impl DnfQuery {
 
     /// Parses a query string, validating field names against `T`.
     ///
-    /// This is the string-parsing counterpart to [`builder`](Self::builder).
-    /// Field names in `query` are checked against [`T::fields`](crate::DnfEvaluable::fields)
-    /// at parse time, so a typo'd field is rejected before evaluation.
+    /// The string-parsing counterpart to [`builder`](Self::builder). Field names are
+    /// checked against [`T::fields`](crate::DnfEvaluable::fields) at parse time, so a
+    /// typo'd field is rejected before evaluation.
+    ///
+    /// This entry point does not enable custom operators and only validates field
+    /// names: dotted nested paths are rejected, and a map field without a map
+    /// target parses but evaluates to `false`. Use
+    /// [`QueryBuilder::parse`](crate::QueryBuilder::parse) to supply custom operators,
+    /// and [`validate`](Self::validate) for full validation.
+    ///
+    /// # Grammar
+    ///
+    /// A query is `(field OP value AND ...) OR (...)`. Values may be quoted strings
+    /// (with `\\`, `\"`, `\n`, `\t`, `\r`, `\/` escapes), numbers
+    /// (`-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`), `true`, `false`, `null`, or arrays.
+    /// Map targets are written `@keys`, `@values`, or `["key"]`. Parentheses group
+    /// only AND clauses, and `ANY OF` is spelled `IN` in query strings.
     ///
     /// # Examples
     ///
@@ -374,8 +414,8 @@ impl DnfQuery {
     /// # Errors
     ///
     /// Returns a parser variant of [`DnfError`](crate::DnfError) if `query` is not
-    /// syntactically valid, or [`DnfError::UnknownField`](crate::DnfError::UnknownField)
-    /// if the query references a field not declared on `T`.
+    /// valid, or [`DnfError::UnknownField`](crate::DnfError::UnknownField) if it
+    /// references a field not declared on `T`.
     #[cfg(feature = "parser")]
     pub fn parse<T: DnfEvaluable>(query: &str) -> Result<DnfQuery, crate::DnfError> {
         let fields: Vec<_> = T::fields().collect();
@@ -415,8 +455,7 @@ impl DnfQuery {
     /// # Errors
     ///
     /// Returns [`DnfError::UnregisteredCustomOp`](crate::DnfError::UnregisteredCustomOp)
-    /// for the first condition referencing an operator that has not been
-    /// registered.
+    /// for the first condition using an unregistered operator.
     ///
     /// # Examples
     ///
@@ -445,10 +484,9 @@ impl DnfQuery {
 
     /// Evaluates the query against a target.
     ///
-    /// Returns `true` if any conjunction matches. Short-circuits on the first
-    /// matching conjunction; standard operators compare directly without
-    /// converting fields to [`Value`], while custom operators convert only the
-    /// fields they touch.
+    /// Returns `true` if any conjunction matches, short-circuiting on the first.
+    /// Standard operators compare directly; custom operators convert only the
+    /// fields they touch to [`Value`].
     ///
     /// # Examples
     ///
@@ -466,35 +504,15 @@ impl DnfQuery {
     /// assert!(query.evaluate(&user));
     /// ```
     pub fn evaluate<T: DnfEvaluable>(&self, target: &T) -> bool {
-        self.conjunctions
-            .iter()
-            .any(|conjunction| self.evaluate_conjunction(conjunction, target))
-    }
-
-    fn evaluate_conjunction<T: DnfEvaluable>(&self, conj: &Conjunction, target: &T) -> bool {
-        if conj.conditions.is_empty() {
-            return true;
-        }
-        conj.conditions
-            .iter()
-            .all(|cond| self.evaluate_condition(cond, target))
-    }
-
-    fn evaluate_condition<T: DnfEvaluable>(&self, cond: &Condition, target: &T) -> bool {
-        if let Some(custom_name) = cond.operator.custom_name() {
-            if let Some(registry) = &self.custom_ops {
-                if let Some(field_value) = target.field_value(&cond.field_name) {
-                    let Some(result) = registry.evaluate(custom_name, &field_value, &cond.value)
-                    else {
-                        return false;
-                    };
-                    return cond.operator.is_inverse() ^ result;
-                }
-            }
-            return false;
-        }
-
-        target.evaluate_field(&cond.field_name, &cond.operator, &cond.value)
+        self.conjunctions.iter().any(|conjunction| {
+            conjunction.evaluate_with(target, |condition| {
+                let custom_name = condition.operator().custom_name()?;
+                let registry = self.custom_ops.as_ref()?;
+                let field_value = target.field_value(condition.field_name())?;
+                let result = registry.evaluate(custom_name, &field_value, condition.value())?;
+                Some(condition.operator().is_inverse() ^ result)
+            })
+        })
     }
 
     /// Returns the number of conjunctions in the query.
@@ -509,8 +527,8 @@ impl DnfQuery {
 
     /// Returns an iterator over every field name referenced by the query.
     ///
-    /// Names appear with duplicates in the order they were added; collect into
-    /// a `HashSet` if you need uniqueness.
+    /// Names appear with duplicates in insertion order; collect into a `HashSet`
+    /// for uniqueness.
     ///
     /// # Examples
     ///
@@ -565,6 +583,10 @@ impl DnfQuery {
 
     /// Returns `true` if the query has no conjunctions and so always evaluates to `false`.
     ///
+    /// The vacuous-OR case: a query with no `.or(...)` clauses matches nothing. An
+    /// OR clause with no conditions is *not* this — that is an empty conjunction and
+    /// makes the query always-true.
+    ///
     /// # Examples
     ///
     /// ```
@@ -578,8 +600,7 @@ impl DnfQuery {
 
     /// Returns `true` if any conjunction is empty and so always evaluates to `true`.
     ///
-    /// The builder filters empty conjunctions, so a `true` result here only
-    /// happens for queries built via deserialization or internal APIs.
+    /// The builder keeps empty conjunctions, so `.or(|c| c)` is always-true.
     ///
     /// # Examples
     ///
@@ -588,6 +609,9 @@ impl DnfQuery {
     ///
     /// let q = DnfQuery::builder().or(|c| c.and("age", Op::GT, 18)).build();
     /// assert!(!q.is_always_true());
+    ///
+    /// let always_true = DnfQuery::builder().or(|c| c).build();
+    /// assert!(always_true.is_always_true());
     /// ```
     pub fn is_always_true(&self) -> bool {
         self.conjunctions.iter().any(|c| c.is_empty())
@@ -595,13 +619,16 @@ impl DnfQuery {
 
     /// Validates field names and custom operators against type `T`.
     ///
+    /// Returns a [`Validated`](crate::Validated) query, which dereferences to
+    /// [`DnfQuery`] for inspection and evaluation. Call
+    /// [`into_inner`](crate::Validated::into_inner) to recover an owned query.
+    ///
     /// # Errors
     ///
     /// - [`DnfError::UnknownField`](crate::DnfError::UnknownField) for the first
-    ///   condition that references a field not declared by `T::fields()`.
+    ///   condition referencing a field not declared by `T::fields()`.
     /// - [`DnfError::UnregisteredCustomOp`](crate::DnfError::UnregisteredCustomOp)
-    ///   for the first condition using a custom operator that has not been
-    ///   registered.
+    ///   for the first condition using an unregistered custom operator.
     /// - [`DnfError::InvalidMapTarget`](crate::DnfError::InvalidMapTarget) when a
     ///   `@keys` / `@values` / `at_key` value is paired with a non-map field.
     ///
@@ -617,19 +644,21 @@ impl DnfQuery {
     ///     .or(|c| c.and("age", Op::GT, 18))
     ///     .build()
     ///     .validate::<User>()?;
+    /// assert_eq!(query.len(), 1);
     /// # Ok::<(), dnf::DnfError>(())
     /// ```
-    pub fn validate<T: crate::DnfEvaluable>(self) -> Result<Self, crate::DnfError> {
+    pub fn validate<T: crate::DnfEvaluable>(
+        self,
+    ) -> Result<crate::Validated<Self>, crate::DnfError> {
         for conj in &self.conjunctions {
             conj.validate::<T>(&|name| self.has_custom_op(name))?;
         }
-        Ok(self)
+        Ok(crate::Validated::new(self))
     }
 
     /// Merges another query into this one as an `OR` combination.
     ///
-    /// Custom-operator registries from `other` are merged in; on name collision,
-    /// `other` wins.
+    /// Registries from `other` are merged in; on name collision, `other` wins.
     ///
     /// # Examples
     ///
@@ -657,12 +686,16 @@ impl DnfQuery {
 impl fmt::Display for DnfQuery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.conjunctions.is_empty() {
-            write!(f, "false")
-        } else {
-            let conjunctions: Vec<String> =
-                self.conjunctions.iter().map(|c| c.to_string()).collect();
-            write!(f, "{}", conjunctions.join(" OR "))
+            return f.write_str("false");
         }
+        let mut conjunctions = self.conjunctions.iter();
+        if let Some(first) = conjunctions.next() {
+            write!(f, "{}", first)?;
+            for conjunction in conjunctions {
+                write!(f, " OR {}", conjunction)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1362,10 +1395,9 @@ mod tests {
     #[test]
     #[cfg(feature = "parser")]
     fn test_display_roundtrip_novalue_custom_op() {
-        // A value-less custom op must display without a trailing `null` and
-        // re-parse to the same display, for both the plain and `NOT` forms.
-        // `novalue` is resolved from the builder's registry at build time, not
-        // inferred from the operand.
+        // A value-less custom op displays without a trailing `null` and re-parses
+        // to the same display, for both plain and `NOT` forms. `novalue` comes from
+        // the builder's registry, not the operand.
         let cases = vec![
             // (op, expected display, description)
             (
@@ -1650,9 +1682,8 @@ mod tests {
             name: "Alice".to_string(),
         };
 
-        // A registry exists (IS_ADULT registered) but the query references a
-        // typo'd inverse op. An unresolved evaluator must not match: the inverse
-        // flag applies only to a real result, never to the "unregistered" case.
+        // The query references a typo'd inverse op. An unresolved evaluator must not
+        // match: the inverse flag applies only to a real result, not "unregistered".
         let query = DnfQuery::builder()
             .with_custom_op(
                 "IS_ADULT",

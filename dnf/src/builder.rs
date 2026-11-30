@@ -2,9 +2,8 @@ use crate::{Condition, Conjunction, DnfQuery, Op, OpRegistry, Value};
 
 /// Constructs a [`DnfQuery`] with a fluent API.
 ///
-/// Each call to [`or`](Self::or) appends a new conjunction (an *OR* clause);
-/// inside the closure, `and` appends a condition (an *AND* clause). Call
-/// [`build`](Self::build) to produce the immutable query.
+/// Each [`or`](Self::or) adds a conjunction (*OR* clause); inside the closure, `and` adds a
+/// condition (*AND* clause). [`build`](Self::build) produces the query.
 ///
 /// # Examples
 ///
@@ -35,11 +34,9 @@ impl QueryBuilder {
 
     /// Parses a query string using the field metadata of `T`.
     ///
-    /// This is a one-shot constructor: it does not return a builder, so it
-    /// cannot be chained with [`or`](Self::or) or
-    /// [`with_custom_op`](Self::with_custom_op). See also
-    /// [`DnfQuery::parse`](crate::DnfQuery::parse), or [`parse`](Self::parse) to
-    /// merge a parsed query into an existing builder.
+    /// One-shot constructor: it returns a query, not a builder, so it cannot be chained. See
+    /// [`parse`](Self::parse) to merge a parsed query into an existing builder and to supply
+    /// custom operators (this entry point does not enable them).
     ///
     /// # Examples
     ///
@@ -56,9 +53,8 @@ impl QueryBuilder {
     ///
     /// # Errors
     ///
-    /// Returns a parser variant of [`DnfError`](crate::DnfError) if `query` is not
-    /// syntactically valid, or [`DnfError::UnknownField`](crate::DnfError::UnknownField)
-    /// if the query references a field not declared on `T`.
+    /// Returns a parser [`DnfError`](crate::DnfError) if `query` is invalid, or
+    /// [`DnfError::UnknownField`](crate::DnfError::UnknownField) if it references a field not on `T`.
     #[cfg(feature = "parser")]
     pub fn from_query<T: crate::DnfEvaluable>(query: &str) -> Result<DnfQuery, crate::DnfError> {
         DnfQuery::parse::<T>(query)
@@ -66,8 +62,7 @@ impl QueryBuilder {
 
     /// Parses a query string and appends its conjunctions to this builder.
     ///
-    /// Custom operators previously registered via
-    /// [`with_custom_op`](Self::with_custom_op) or
+    /// Custom operators registered via [`with_custom_op`](Self::with_custom_op) or
     /// [`with_custom_ops`](Self::with_custom_ops) are recognized by the parser.
     ///
     /// # Examples
@@ -89,9 +84,8 @@ impl QueryBuilder {
     ///
     /// # Errors
     ///
-    /// Returns a parser variant of [`DnfError`](crate::DnfError) if `query` is not
-    /// syntactically valid, or [`DnfError::UnknownField`](crate::DnfError::UnknownField)
-    /// if the query references a field not declared on `T`.
+    /// Returns a parser [`DnfError`](crate::DnfError) if `query` is invalid, or
+    /// [`DnfError::UnknownField`](crate::DnfError::UnknownField) if it references a field not on `T`.
     #[cfg(feature = "parser")]
     pub fn parse<T: crate::DnfEvaluable>(mut self, query: &str) -> Result<Self, crate::DnfError> {
         let fields: Vec<_> = T::fields().collect();
@@ -100,18 +94,15 @@ impl QueryBuilder {
         let parsed_query =
             crate::parser::parse_with_fields(query, &fields, custom_op_names, novalue_ops)?;
 
-        for conj in parsed_query.into_conjunctions() {
-            self.conjunctions.push(conj);
-        }
+        self.conjunctions.extend(parsed_query.into_conjunctions());
 
         Ok(self)
     }
 
     /// Appends a conjunction (an *OR* clause) to the query.
     ///
-    /// The closure receives a builder on which `and` can be chained to add
-    /// conditions. An empty conjunction (one with no conditions) is filtered
-    /// out by [`build`](Self::build).
+    /// The closure receives a builder on which `and` chains conditions. An empty conjunction is kept
+    /// and evaluates to `true`, matching [`Conjunction`] semantics.
     ///
     /// # Examples
     ///
@@ -138,8 +129,7 @@ impl QueryBuilder {
 
     /// Merges another query's conjunctions into this builder (OR combination).
     ///
-    /// Custom operators registered on `query` are merged into this builder's
-    /// registry; on name collision, `query`'s entry replaces this builder's.
+    /// Custom operators on `query` are merged in; on name collision, `query`'s entry wins.
     ///
     /// # Examples
     ///
@@ -170,9 +160,8 @@ impl QueryBuilder {
 
     /// Attaches a custom operator registry to the query being built.
     ///
-    /// Replaces any registry previously set on this builder. To register a
-    /// single operator without constructing a [`OpRegistry`] first, see
-    /// [`with_custom_op`](Self::with_custom_op).
+    /// Replaces any registry already set. To register a single operator without building an
+    /// [`OpRegistry`] first, see [`with_custom_op`](Self::with_custom_op).
     ///
     /// # Examples
     ///
@@ -199,12 +188,9 @@ impl QueryBuilder {
 
     /// Registers a custom operator on the builder's registry.
     ///
-    /// `name` is the operator's identifier; `novalue` is `true` if the
-    /// operator takes no right-hand value in a parsed query (e.g.
-    /// `age IS_ADULT` instead of `age IS_ADULT 1`); `f` is the evaluator
-    /// `(field_value, query_value) -> bool`.
-    ///
-    /// Lazily creates an [`OpRegistry`] on first call.
+    /// `name` is the operator's identifier; `novalue` is `true` if it takes no right-hand value in a
+    /// parsed query (e.g. `age IS_ADULT`, not `age IS_ADULT 1`); `f` is the evaluator
+    /// `(field_value, query_value) -> bool`. An [`OpRegistry`] is created lazily on first call.
     ///
     /// # Examples
     ///
@@ -233,8 +219,9 @@ impl QueryBuilder {
 
     /// Validates field names and custom operators against type `T`.
     ///
-    /// Call before [`build`](Self::build) to catch typos and missing custom
-    /// operator registrations early.
+    /// Validation is terminal: the returned [`Validated`](crate::Validated) builder
+    /// only exposes [`build`](crate::Validated::build), so no conditions can be
+    /// added after this call.
     ///
     /// # Examples
     ///
@@ -255,24 +242,25 @@ impl QueryBuilder {
     ///
     /// # Errors
     ///
-    /// - [`DnfError::UnknownField`](crate::DnfError::UnknownField) if a
-    ///   condition references a field not declared on `T`.
-    /// - [`DnfError::UnregisteredCustomOp`](crate::DnfError::UnregisteredCustomOp)
-    ///   if a condition uses a custom operator that has not been registered
-    ///   on this builder.
-    /// - [`DnfError::InvalidMapTarget`](crate::DnfError::InvalidMapTarget) if
-    ///   a map-targeted [`Value`] (such as [`Value::AtKey`]) is applied to a
-    ///   non-map field.
-    pub fn validate<T: crate::DnfEvaluable>(self) -> Result<Self, crate::DnfError> {
+    /// - [`DnfError::UnknownField`](crate::DnfError::UnknownField) if a condition references a field
+    ///   not declared on `T`.
+    /// - [`DnfError::UnregisteredCustomOp`](crate::DnfError::UnregisteredCustomOp) if a condition
+    ///   uses a custom operator not registered on this builder.
+    /// - [`DnfError::InvalidMapTarget`](crate::DnfError::InvalidMapTarget) if a map-targeted
+    ///   [`Value`] (such as [`Value::AtKey`]) is applied to a non-map field.
+    pub fn validate<T: crate::DnfEvaluable>(
+        self,
+    ) -> Result<crate::Validated<Self>, crate::DnfError> {
         for conj in &self.conjunctions {
             conj.validate::<T>(&|name| self.custom_ops.as_ref().is_some_and(|r| r.contains(name)))?;
         }
-        Ok(self)
+        Ok(crate::Validated::new(self))
     }
 
     /// Builds the final [`DnfQuery`].
     ///
-    /// Empty conjunctions (those with no conditions) are filtered out.
+    /// Empty conjunctions are kept and evaluate to `true`, matching [`Conjunction`] semantics. A
+    /// query with no OR clauses is always-false: it matches nothing and displays as `false`.
     ///
     /// # Examples
     ///
@@ -287,12 +275,7 @@ impl QueryBuilder {
     /// ```
     #[must_use]
     pub fn build(self) -> DnfQuery {
-        let conjunctions = self
-            .conjunctions
-            .into_iter()
-            .filter(|c| !c.is_empty())
-            .collect();
-        let mut query = DnfQuery::from_conjunctions(conjunctions);
+        let mut query = DnfQuery::from_conjunctions(self.conjunctions);
         if let Some(custom_ops) = self.custom_ops {
             query = query.set_custom_ops(custom_ops);
         }
@@ -302,9 +285,8 @@ impl QueryBuilder {
 
 /// Builds a single conjunction (an *AND* clause).
 ///
-/// Obtained via the closure passed to [`QueryBuilder::or`]. Each call to
-/// [`and`](Self::and) appends one [`Condition`] to the conjunction.
-#[doc(hidden)]
+/// Obtained via the closure passed to [`QueryBuilder::or`]. Each [`and`](Self::and) appends one
+/// [`Condition`].
 #[derive(Default)]
 pub struct ConjunctionBuilder {
     conditions: Vec<Condition>,
@@ -434,10 +416,10 @@ mod tests {
                 expected_conditions_per_conjunction: vec![1, 1, 1, 1, 1],
             },
             BuilderStructureCase {
-                name: "empty conjunction (filtered out)",
+                name: "empty conjunction (kept)",
                 build_fn: || QueryBuilder::new().or(|c| c).build(),
-                expected_conjunctions: 0,
-                expected_conditions_per_conjunction: vec![],
+                expected_conjunctions: 1,
+                expected_conditions_per_conjunction: vec![0],
             },
         ];
 
@@ -923,16 +905,16 @@ mod tests {
         }
 
         #[test]
-        fn test_builder_validate_chaining() {
-            // Validate returns Self for chaining
+        fn test_builder_validate_is_terminal() {
+            // `validate` returns a `Validated` builder whose only continuation is
+            // `build`, so conditions cannot be added after validation.
             let query = QueryBuilder::new()
                 .or(|c| c.and("title", Op::EQ, "test"))
                 .validate::<TestDoc>()
                 .expect("should validate")
-                .or(|c| c.and("count", Op::GT, 0)) // Can add more after validate
                 .build();
 
-            assert_eq!(query.conjunctions().len(), 2);
+            assert_eq!(query.conjunctions().len(), 1);
         }
 
         #[test]
@@ -989,6 +971,49 @@ mod tests {
                     expected
                 );
             }
+        }
+
+        #[test]
+        fn test_builder_empty_conjunction_is_always_true() {
+            // An empty OR clause is always-true and is kept by build(), so
+            // "A OR TRUE" stays TRUE instead of degenerating to A.
+            let doc = TestDoc {
+                title: "t".into(),
+                count: 1,
+            };
+
+            let query = QueryBuilder::new()
+                .or(|c| c.and("count", Op::GT, 100))
+                .or(|c| c)
+                .build();
+            assert!(query.is_always_true());
+            assert!(query.evaluate(&doc));
+
+            let always_true = QueryBuilder::new().or(|c| c).build();
+            assert!(always_true.is_always_true());
+            assert!(always_true.evaluate(&doc));
+
+            // A query with no OR clauses at all is still always-false.
+            let empty = QueryBuilder::new().build();
+            assert!(empty.is_always_false());
+            assert!(!empty.evaluate(&doc));
+        }
+
+        #[test]
+        fn test_builder_or_query_keeps_always_true() {
+            let always_true = QueryBuilder::new().or(|c| c).build();
+            let doc = TestDoc {
+                title: "t".into(),
+                count: 1,
+            };
+
+            let query = QueryBuilder::new()
+                .or(|c| c.and("count", Op::GT, 100))
+                .or_query(always_true)
+                .build();
+
+            assert!(query.is_always_true());
+            assert!(query.evaluate(&doc));
         }
 
         #[test]

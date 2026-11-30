@@ -19,21 +19,16 @@ struct Account {
 
 #[test]
 fn test_null_operand_evaluates_without_error() {
-    // A `null` operand is accepted by the parser and resolved at eval time
-    // rather than rejected: string operators yield `false`, and equality is a
-    // real null/None check.
+    // null operand resolved at eval: string ops → false, equality is null check.
     let acc = Account {
         name: "alice".to_string(),
         nick: None,
     };
 
-    // (query, expected eval result, description)
     let cases = vec![
-        // String operators against a populated field: null operand → false.
         ("name CONTAINS null", false, "CONTAINS null → false"),
         ("name STARTS WITH null", false, "STARTS WITH null → false"),
         ("name ENDS WITH null", false, "ENDS WITH null → false"),
-        // Equality is a genuine null check.
         (
             "name == null",
             false,
@@ -57,8 +52,7 @@ fn test_null_operand_evaluates_without_error() {
 
 #[test]
 fn test_parse_cross_numeric_evaluates() {
-    // A numeric literal of any sign parses on an unsigned field and evaluates
-    // cross-type: `age > -5` is a real comparison, not a parse error.
+    // numeric literal parses cross-type: unsigned field accepts negative literals.
     let cases = vec![
         (0u32, "age > -5", true, "0 > -5 cross-type"),
         (10u32, "age > -5", true, "10 > -5 cross-type"),
@@ -82,8 +76,7 @@ fn test_parse_cross_numeric_evaluates() {
 
 #[test]
 fn test_between_negative_lower_bound_on_unsigned_field() {
-    // A negative lower bound on an unsigned field is clamped to 0 rather than
-    // making the whole range unsatisfiable.
+    // negative lower bound clamped to 0, not unsatisfiable.
     let cases = vec![
         (3u32, "age BETWEEN [-5, 10]", true),
         (8u32, "age BETWEEN [-5, 10]", true),
@@ -123,44 +116,50 @@ struct Tagged {
 
 #[test]
 fn test_map_field_operands_are_validated() {
-    // Map-field conditions get the same operand-shape checks as other fields.
-    let rejected = vec![
-        r#"meta["k"] BETWEEN [1]"#,
-        r#"meta["k"] BETWEEN [1, 2, 3]"#,
-        r#"meta["k"] IN 1"#,
+    // Map-field conditions get operand-shape checks.
+    let cases: Vec<(&str, bool, &str)> = vec![
+        (
+            r#"meta["k"] BETWEEN [1]"#,
+            false,
+            "BETWEEN needs two bounds",
+        ),
+        (
+            r#"meta["k"] BETWEEN [1, 2, 3]"#,
+            false,
+            "BETWEEN rejects three bounds",
+        ),
+        (r#"meta["k"] IN 1"#, false, "IN needs an array operand"),
+        (r#"meta["k"] BETWEEN [1, 2]"#, true, "well-formed BETWEEN"),
+        (r#"meta["k"] IN [1, 2]"#, true, "well-formed IN"),
+        (r#"meta["k"] == 1"#, true, "scalar equality"),
     ];
-    for query_str in rejected {
-        assert!(
-            DnfQuery::parse::<Tagged>(query_str).is_err(),
-            "'{query_str}' should be rejected"
-        );
-    }
-
-    let accepted = vec![
-        r#"meta["k"] BETWEEN [1, 2]"#,
-        r#"meta["k"] IN [1, 2]"#,
-        r#"meta["k"] == 1"#,
-    ];
-    for query_str in accepted {
-        assert!(
+    for (query_str, expect_ok, desc) in cases {
+        assert_eq!(
             DnfQuery::parse::<Tagged>(query_str).is_ok(),
-            "'{query_str}' should parse"
+            expect_ok,
+            "Failed: {desc}"
         );
     }
 }
 
 #[test]
 fn test_array_operand_on_scalar_equality_is_rejected() {
-    // An array can never equal a scalar field; membership operators exist for that.
-    for query_str in [
-        r#"name == ["a", "b"]"#,
-        r#"name != ["a"]"#,
-        r#"name CONTAINS ["a"]"#,
-    ] {
-        assert!(
-            DnfQuery::parse::<Tagged>(query_str).is_err(),
-            "'{query_str}' should be rejected"
+    // array cannot equal scalar field; use membership operators.
+    let cases: Vec<(&str, bool, &str)> = vec![
+        (r#"name == ["a", "b"]"#, false, "== rejects array operand"),
+        (r#"name != ["a"]"#, false, "!= rejects array operand"),
+        (
+            r#"name CONTAINS ["a"]"#,
+            false,
+            "CONTAINS rejects array operand",
+        ),
+        (r#"name IN ["a", "b"]"#, true, "IN accepts array operand"),
+    ];
+    for (query_str, expect_ok, desc) in cases {
+        assert_eq!(
+            DnfQuery::parse::<Tagged>(query_str).is_ok(),
+            expect_ok,
+            "Failed: {desc}"
         );
     }
-    assert!(DnfQuery::parse::<Tagged>(r#"name IN ["a", "b"]"#).is_ok());
 }
