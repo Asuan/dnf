@@ -4,6 +4,8 @@
 //! casting the integer to `f64` (which would collapse `2^53 + 1` onto
 //! `2^53`). These tests pin that behaviour through the public evaluate path.
 
+#![cfg(feature = "derive")]
+
 use dnf::{DnfEvaluable, DnfQuery, Op, Value, MAX_SAFE_INTEGER_FOR_FLOAT};
 
 #[derive(DnfEvaluable)]

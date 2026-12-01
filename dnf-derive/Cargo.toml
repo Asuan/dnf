@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-rust-version = "1.80"
+rust-version = "1.85"
 description = "Derive macro for dnf crate - generates DnfEvaluable trait implementations"
 repository = "https://github.com/Asuan/dnf"
 documentation = "https://docs.rs/dnf-derive"
@@ -25,4 +25,4 @@ quote = "1.0"
 proc-macro2 = "1.0"
 
 [dev-dependencies]
-dnf = { path = "../dnf" }
+dnf = { path = "../dnf", default-features = false }

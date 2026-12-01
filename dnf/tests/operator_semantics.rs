@@ -4,7 +4,7 @@
 //! result; these tests pin the actual semantics through the parser + derive
 //! path, including inclusive-range bounds and empty-pattern edge cases.
 
-#![cfg(feature = "parser")]
+#![cfg(all(feature = "derive", feature = "parser"))]
 
 use dnf::{DnfEvaluable, DnfQuery};
 

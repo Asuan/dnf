@@ -103,6 +103,8 @@ impl Condition {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{Condition, DnfEvaluable, Op, Value};
     ///
     /// #[derive(DnfEvaluable)]
@@ -116,6 +118,7 @@ impl Condition {
     ///     .conditions()[0]
     ///     .clone();
     /// assert!(cond.evaluate(&user));
+    /// # }
     /// ```
     pub fn evaluate<T: DnfEvaluable>(&self, target: &T) -> bool {
         target.evaluate_field(&self.field_name, &self.operator, &self.value)
@@ -174,6 +177,8 @@ impl Conjunction {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, DnfQuery, Op};
     ///
     /// #[derive(DnfEvaluable)]
@@ -184,6 +189,7 @@ impl Conjunction {
     ///     .or(|c| c.and("age", Op::GT, 18).and("premium", Op::EQ, true))
     ///     .build();
     /// assert!(query.conjunctions()[0].evaluate(&user));
+    /// # }
     /// ```
     pub fn evaluate<T: DnfEvaluable>(&self, target: &T) -> bool {
         self.evaluate_with(target, |_| None)
@@ -294,6 +300,8 @@ impl fmt::Display for Conjunction {
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "derive")]
+/// # {
 /// use dnf::{DnfEvaluable, DnfQuery, Op};
 ///
 /// #[derive(DnfEvaluable)]
@@ -305,6 +313,7 @@ impl fmt::Display for Conjunction {
 ///     .or(|c| c.and("premium", Op::EQ, true))
 ///     .build();
 /// assert!(query.evaluate(&user));
+/// # }
 /// ```
 #[cfg_attr(not(feature = "parser"), allow(rustdoc::broken_intra_doc_links))]
 #[derive(Debug, Clone, Default)]
@@ -401,6 +410,9 @@ impl DnfQuery {
     /// # Examples
     ///
     /// ```
+    /// # fn main() -> Result<(), dnf::DnfError> {
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, DnfQuery};
     ///
     /// #[derive(DnfEvaluable)]
@@ -408,7 +420,9 @@ impl DnfQuery {
     ///
     /// let query = DnfQuery::parse::<User>("age > 18")?;
     /// assert_eq!(query.len(), 1);
+    /// # }
     /// # Ok::<(), dnf::DnfError>(())
+    /// # }
     /// ```
     ///
     /// # Errors
@@ -491,6 +505,8 @@ impl DnfQuery {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, DnfQuery, Op};
     ///
     /// #[derive(DnfEvaluable)]
@@ -502,6 +518,7 @@ impl DnfQuery {
     ///     .or(|c| c.and("premium", Op::EQ, true))
     ///     .build();
     /// assert!(query.evaluate(&user));
+    /// # }
     /// ```
     pub fn evaluate<T: DnfEvaluable>(&self, target: &T) -> bool {
         self.conjunctions.iter().any(|conjunction| {
@@ -635,6 +652,9 @@ impl DnfQuery {
     /// # Examples
     ///
     /// ```
+    /// # fn main() -> Result<(), dnf::DnfError> {
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, DnfQuery, Op};
     ///
     /// #[derive(DnfEvaluable)]
@@ -645,7 +665,9 @@ impl DnfQuery {
     ///     .build()
     ///     .validate::<User>()?;
     /// assert_eq!(query.len(), 1);
+    /// # }
     /// # Ok::<(), dnf::DnfError>(())
+    /// # }
     /// ```
     pub fn validate<T: crate::DnfEvaluable>(
         self,

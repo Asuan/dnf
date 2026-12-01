@@ -509,7 +509,6 @@ mod sealed {
 /// assert_eq!(42u64.as_dnf_str(), None);
 /// assert!(42u64 == Value::Uint(42));
 /// ```
-#[allow(private_bounds)]
 pub trait DnfValue: sealed::Sealed + PartialEq<Value> + PartialOrd<Value> {
     /// Returns a borrowed string view, or [`None`] for non-string values.
     ///
@@ -1425,7 +1424,10 @@ impl From<&Box<str>> for Value {
 
 // Box<str>: a single string, not an array.
 #[cfg(feature = "serde")]
-#[allow(clippy::borrowed_box)]
+#[expect(
+    clippy::borrowed_box,
+    reason = "serde serialize signature requires &Box<str>"
+)]
 fn serialize_box_str<S>(boxed: &Box<str>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -1513,7 +1515,10 @@ impl_serde_box_hashset!(bool, serialize_bool_set, deserialize_bool_set);
 
 // AtKey: (Box<str>, Box<Value>) -> { "key": "...", "value": ... }
 #[cfg(feature = "serde")]
-#[allow(clippy::borrowed_box)]
+#[expect(
+    clippy::borrowed_box,
+    reason = "serde serialize signature requires &Box<str>"
+)]
 fn serialize_at_key<S>(key: &Box<str>, value: &Value, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -2346,7 +2351,10 @@ mod tests {
 
     // Exercising the owned-string `PartialEq<Value>` impls (`String`, `Box<str>`)
     // is the point here, so comparing an owned instance is intentional.
-    #[allow(clippy::cmp_owned)]
+    #[expect(
+        clippy::cmp_owned,
+        reason = "comparing owned instances is the point of the test"
+    )]
     #[test]
     fn test_none_is_never_a_string() {
         // `Value::None` renders as `""` but must never equal a string, not even

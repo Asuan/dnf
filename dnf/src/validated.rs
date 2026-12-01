@@ -25,6 +25,9 @@ impl Validated<QueryBuilder> {
     /// # Examples
     ///
     /// ```
+    /// # fn main() -> Result<(), dnf::DnfError> {
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, DnfQuery, Op};
     ///
     /// #[derive(DnfEvaluable)]
@@ -35,7 +38,9 @@ impl Validated<QueryBuilder> {
     ///     .validate::<User>()?
     ///     .build();
     /// assert_eq!(query.len(), 1);
+    /// # }
     /// # Ok::<(), dnf::DnfError>(())
+    /// # }
     /// ```
     #[must_use]
     pub fn build(self) -> DnfQuery {
@@ -49,6 +54,9 @@ impl Validated<DnfQuery> {
     /// # Examples
     ///
     /// ```
+    /// # fn main() -> Result<(), dnf::DnfError> {
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, DnfQuery, Op};
     ///
     /// #[derive(DnfEvaluable)]
@@ -60,7 +68,9 @@ impl Validated<DnfQuery> {
     ///     .validate::<User>()?
     ///     .into_inner();
     /// assert_eq!(query.len(), 1);
+    /// # }
     /// # Ok::<(), dnf::DnfError>(())
+    /// # }
     /// ```
     #[must_use]
     pub fn into_inner(self) -> DnfQuery {

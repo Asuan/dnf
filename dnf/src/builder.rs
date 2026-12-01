@@ -41,6 +41,9 @@ impl QueryBuilder {
     /// # Examples
     ///
     /// ```
+    /// # fn main() -> Result<(), dnf::DnfError> {
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, QueryBuilder};
     ///
     /// #[derive(DnfEvaluable)]
@@ -48,7 +51,9 @@ impl QueryBuilder {
     ///
     /// let query = QueryBuilder::from_query::<User>("age > 18")?;
     /// assert_eq!(query.len(), 1);
+    /// # }
     /// # Ok::<(), dnf::DnfError>(())
+    /// # }
     /// ```
     ///
     /// # Errors
@@ -68,6 +73,9 @@ impl QueryBuilder {
     /// # Examples
     ///
     /// ```
+    /// # fn main() -> Result<(), dnf::DnfError> {
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, DnfQuery, Op};
     ///
     /// #[derive(DnfEvaluable)]
@@ -79,7 +87,9 @@ impl QueryBuilder {
     ///     .build();
     ///
     /// assert_eq!(query.len(), 2);
+    /// # }
     /// # Ok::<(), dnf::DnfError>(())
+    /// # }
     /// ```
     ///
     /// # Errors
@@ -226,6 +236,9 @@ impl QueryBuilder {
     /// # Examples
     ///
     /// ```
+    /// # fn main() -> Result<(), dnf::DnfError> {
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, DnfQuery, Op};
     ///
     /// #[derive(DnfEvaluable)]
@@ -237,7 +250,9 @@ impl QueryBuilder {
     ///     .build();
     ///
     /// assert_eq!(query.len(), 1);
+    /// # }
     /// # Ok::<(), dnf::DnfError>(())
+    /// # }
     /// ```
     ///
     /// # Errors

@@ -1,7 +1,7 @@
 //! Tests that the parser accepts cross-type numeric literals and that the
 //! resulting queries evaluate correctly (parser type-leniency, Phase 2).
 
-#![cfg(feature = "parser")]
+#![cfg(all(feature = "derive", feature = "parser"))]
 
 use dnf::{DnfEvaluable, DnfQuery};
 use std::collections::HashMap;

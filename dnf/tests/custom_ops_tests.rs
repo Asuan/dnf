@@ -4,6 +4,8 @@
 //! queries are evaluated before any serialization, mirroring
 //! `dnf/examples/custom_operators.rs`.
 
+#![cfg(feature = "derive")]
+
 use dnf::{DnfEvaluable, DnfQuery, Op, OpRegistry, Value};
 use std::borrow::Cow;
 

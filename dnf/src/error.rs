@@ -4,9 +4,9 @@ use thiserror::Error;
 /// Renders an optional position as ` at position N`, or an empty borrowed
 /// string when `None` (no allocation on the evaluation-time path).
 fn position_suffix(position: Option<usize>) -> Cow<'static, str> {
-    position
-        .map(|p| Cow::Owned(format!(" at position {p}")))
-        .unwrap_or(Cow::Borrowed(""))
+    position.map_or(Cow::Borrowed(""), |p| {
+        Cow::Owned(format!(" at position {p}"))
+    })
 }
 
 /// Renders ` at position N near `…`` for parser-error Display strings.
@@ -76,6 +76,8 @@ fn get_context(input: &str, position: usize) -> String {
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "derive")]
+/// # {
 /// use dnf::{DnfEvaluable, DnfError, DnfQuery, Op};
 ///
 /// #[derive(DnfEvaluable)]
@@ -87,6 +89,7 @@ fn get_context(input: &str, position: usize) -> String {
 ///     .unwrap_err();
 ///
 /// assert!(matches!(err, DnfError::UnknownField { .. }));
+/// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Error)]
 #[non_exhaustive]

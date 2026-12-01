@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-rust-version = "1.80"
+rust-version = "1.85"
 description = "Build and evaluate DNF (Disjunctive Normal Form) queries with a fluent API"
 repository = "https://github.com/Asuan/dnf"
 documentation = "https://docs.rs/dnf"
@@ -18,7 +18,7 @@ all-features = true
 targets = []
 
 [dependencies]
-dnf-derive = { version = "=0.2.3", path = "../dnf-derive", optional = true }
+dnf-derive = { version = "=0.2.4", path = "../dnf-derive", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 thiserror = "2.0.18"
 
@@ -64,7 +64,7 @@ path = "examples/serialization.rs"
 required-features = ["serde", "parser", "derive"]
 
 [dev-dependencies]
-criterion = { version = "0.8", features = ["html_reports"] }
+criterion = { version = "0.7", features = ["html_reports"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

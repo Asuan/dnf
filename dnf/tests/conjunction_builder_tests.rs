@@ -1,3 +1,5 @@
+#![cfg(feature = "derive")]
+
 use dnf::{DnfError, DnfEvaluable, DnfQuery, Op};
 
 #[derive(DnfEvaluable)]

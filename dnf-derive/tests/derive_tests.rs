@@ -1,3 +1,8 @@
+// `dnf` is built without its default features, so the `DnfEvaluable` derive
+// macro is not re-exported by it; the macro comes from the crate under test and
+// the trait (and everything else) comes from `dnf`. Reference the macro by a
+// fully-qualified path so this file compiles whether or not the workspace's
+// unified feature set enables `dnf/derive`.
 use dnf::{DnfEvaluable, DnfQuery, Op, Value};
 use std::collections::HashSet;
 
@@ -9,7 +14,7 @@ fn test_field_condition<T: DnfEvaluable>(data: &T, field: &str, op: Op, value: V
     query.evaluate(data)
 }
 
-#[derive(DnfEvaluable)]
+#[derive(dnf_derive::DnfEvaluable)]
 struct User {
     age: u32,
     name: String,
@@ -96,7 +101,7 @@ fn test_derive_complex_query() {
     assert!(query.evaluate(&user));
 }
 
-#[derive(DnfEvaluable)]
+#[derive(dnf_derive::DnfEvaluable)]
 struct Product {
     #[dnf(rename = "product_id")]
     id: u64,
@@ -164,7 +169,7 @@ fn test_derive_skip_attribute() {
     ));
 }
 
-#[derive(DnfEvaluable)]
+#[derive(dnf_derive::DnfEvaluable)]
 struct AttributeOrdering {
     // `skip` after a `key = value` entry must still be honored.
     #[dnf(rename = "secret_name", skip)]
@@ -217,7 +222,7 @@ fn test_derive_attributes_after_value_entries() {
     }
 }
 
-#[derive(DnfEvaluable)]
+#[derive(dnf_derive::DnfEvaluable)]
 struct OptionalFields {
     name: String,
     age: Option<u32>,
@@ -273,7 +278,7 @@ fn test_derive_option_fields() {
     }
 }
 
-#[derive(DnfEvaluable)]
+#[derive(dnf_derive::DnfEvaluable)]
 struct AllNumericTypes {
     u8_field: u8,
     u16_field: u16,
@@ -385,19 +390,19 @@ fn test_fields_with_attributes() {
 
 // ==================== Nested Fields ====================
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct PersonName {
     first: String,
     last: String,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct ContactInfo {
     email: String,
     phone: Option<String>,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct Person {
     id: u64,
     #[dnf(nested)]
@@ -536,14 +541,14 @@ fn test_nested_field_operations() {
 
 // ==================== Corner Cases ====================
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct NestedOptional {
     id: u64,
     #[dnf(nested)]
     details: OptionalDetails,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct OptionalDetails {
     name: Option<String>,
     count: Option<u32>,
@@ -596,25 +601,25 @@ fn test_nested_with_none_values() {
     }
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct DeepNested {
     #[dnf(nested)]
     level1: Level1,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct Level1 {
     #[dnf(nested)]
     level2: Level2,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct Level2 {
     #[dnf(nested)]
     level3: Level3,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct Level3 {
     value: String,
 }
@@ -658,7 +663,7 @@ fn test_deeply_nested_fields() {
     }
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct EmptyStringFields {
     name: String,
     description: String,
@@ -705,7 +710,7 @@ fn test_empty_string_fields() {
     }
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct ZeroValues {
     int_val: i64,
     uint_val: u64,
@@ -790,7 +795,7 @@ fn test_unknown_nested_field() {
     }
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct SpecialCharFields {
     unicode_name: String,
     with_newlines: String,
@@ -839,7 +844,7 @@ fn test_unicode_and_special_chars() {
 
 // ==================== Vec Fields ====================
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct UserWithTags {
     id: u64,
     name: String,
@@ -1136,7 +1141,7 @@ fn test_vec_zero_copy_evaluation() {
     );
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct DataWithOptionalVec {
     id: u64,
     tags: Option<Vec<String>>,
@@ -1205,7 +1210,7 @@ fn test_optional_vec_field() {
 
 // ==================== HashSet Fields ====================
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct UserWithHashSets {
     id: u64,
     name: String,
@@ -1439,7 +1444,7 @@ fn test_hashset_membership_operators() {
     }
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct DataWithOptionalHashSet {
     id: u64,
     tags: Option<HashSet<String>>,
@@ -1487,14 +1492,14 @@ fn test_optional_hashset_field() {
 
 // ==================== Deep Nested Fields (3 levels) ====================
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct Address {
     street: String,
     city: String,
     zip: String,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct Location {
     #[dnf(nested)]
     address: Address,
@@ -1502,7 +1507,7 @@ struct Location {
     floor: u32,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct Organization {
     id: u64,
     name: String,
@@ -1667,7 +1672,7 @@ fn test_deep_nested_fields_nonexistent_path() {
 
 use std::collections::LinkedList;
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct DocumentWithLinkedList {
     id: u64,
     #[dnf(iter)]
@@ -1756,13 +1761,13 @@ fn test_dnf_iter_field_kind() {
 
 // ==================== Nested Collections ====================
 
-#[derive(DnfEvaluable, Debug, Clone)]
+#[derive(dnf_derive::DnfEvaluable, Debug, Clone)]
 struct OfficeLocation {
     city: String,
     zip: String,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct CompanyWithOffices {
     name: String,
     offices: Vec<OfficeLocation>, // Auto-detected as nested
@@ -1847,12 +1852,12 @@ fn test_nested_vec_empty() {
 
 // Regression: an operator that does not apply to the leaf field must stay false
 // when negated, on every nested/collection dispatch path.
-#[derive(DnfEvaluable, Debug, Clone)]
+#[derive(dnf_derive::DnfEvaluable, Debug, Clone)]
 struct NestedCity {
     city: String,
 }
 
-#[derive(DnfEvaluable, Debug, Clone)]
+#[derive(dnf_derive::DnfEvaluable, Debug, Clone)]
 struct NegationFixture {
     city: String,
     #[dnf(nested)]
@@ -2018,7 +2023,7 @@ fn test_inapplicable_negated_operator_on_absent_optional_fields() {
 
 use std::collections::HashMap;
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct OrgWithBranches {
     name: String,
     branches: HashMap<String, OfficeLocation>, // Auto-detected
@@ -2264,7 +2269,7 @@ fn test_nested_vec_with_query_builder() {
 
 use std::borrow::Cow;
 
-#[derive(DnfEvaluable)]
+#[derive(dnf_derive::DnfEvaluable)]
 struct DocWithCow {
     title: Cow<'static, str>,
     content: String,
@@ -2362,7 +2367,7 @@ fn test_cow_str_with_complex_query() {
     assert!(query2.evaluate(&doc)); // Should pass because first conjunction matches
 }
 
-#[derive(DnfEvaluable)]
+#[derive(dnf_derive::DnfEvaluable)]
 struct DocWithOptionalCow {
     title: Option<Cow<'static, str>>,
     tags: Option<Vec<Cow<'static, str>>>,
@@ -2419,7 +2424,7 @@ fn test_optional_cow_str_field() {
 
 // ==================== Box<str> Tests ====================
 
-#[derive(DnfEvaluable)]
+#[derive(dnf_derive::DnfEvaluable)]
 struct DocWithBoxStr {
     title: Box<str>,
     tag: Box<str>,
@@ -2528,25 +2533,25 @@ fn test_box_str_field() {
 //   plain maps (`@keys` / `@values` / `["key"]`), and full-path validation
 //   (reject `scalar.tail`, `collection.unknown`, targetless maps).
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct DocWithMetadata {
     title: String,
     metadata: HashMap<String, String>,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct CompanyWithOptionalOffices {
     name: String,
     offices: Option<Vec<OfficeLocation>>,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct OrgWithOptionalBranches {
     name: String,
     branches: Option<HashMap<String, OfficeLocation>>,
 }
 
-#[derive(DnfEvaluable, Debug)]
+#[derive(dnf_derive::DnfEvaluable, Debug)]
 struct PersonWithOptionalAddress {
     name: String,
     #[dnf(nested)]

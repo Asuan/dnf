@@ -95,6 +95,16 @@ jobs:
       - name: Test default features (derive)
         run: cargo test --workspace
 
+      - name: Verify no-default-features build is minimal
+        # The plain `--no-default-features` test is only meaningful if it does
+        # not transitively re-enable `derive` (e.g. via dev-dependency
+        # feature unification). Guard against regressions here.
+        run: |
+          if cargo tree -p dnf --no-default-features --edges normal | grep -q dnf-derive; then
+            echo "::error::minimal build still pulls in dnf-derive; check feature unification"
+            exit 1
+          fi
+
       - name: Test no default features (builder only)
         run: cargo test --workspace --no-default-features
 
@@ -108,15 +118,15 @@ jobs:
         run: cargo test --workspace --no-default-features --features "parser,derive"
 
   msrv:
-    name: MSRV 1.80
+    name: MSRV 1.85
     needs: [ checks ]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain 1.80
-        uses: dtolnay/rust-toolchain@1.80
+      - name: Install Rust toolchain 1.85
+        uses: dtolnay/rust-toolchain@1.85
 
       - name: Check with MSRV
         run: cargo check --workspace --all-targets --all-features

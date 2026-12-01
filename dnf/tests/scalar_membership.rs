@@ -1,7 +1,7 @@
 //! End-to-end tests for scalar `IN` / `ALL OF` membership through the parser and
 //! derive macro (regression for scalar `IN`/`ALL OF` previously failing open).
 
-#![cfg(feature = "parser")]
+#![cfg(all(feature = "derive", feature = "parser"))]
 
 use dnf::{DnfEvaluable, DnfQuery};
 

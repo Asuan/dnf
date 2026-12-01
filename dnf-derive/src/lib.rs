@@ -51,7 +51,7 @@ const PRIMITIVES: &[&str] = &[
 /// ```
 /// use dnf::{DnfEvaluable, DnfQuery, Op};
 ///
-/// #[derive(DnfEvaluable)]
+/// #[derive(dnf_derive::DnfEvaluable)]
 /// struct User {
 ///     age: u32,
 ///     name: String,
@@ -298,13 +298,8 @@ fn is_value_convertible(type_str: &str) -> bool {
 /// Custom scalar types use `DnfField::evaluate()` directly and are not nested.
 fn is_nested_type(type_str: &str) -> bool {
     // Vec<T> of nested struct.
-    if type_str.starts_with("Vec<") {
-        if let Some(inner) = type_str
-            .strip_prefix("Vec<")
-            .and_then(|s| s.strip_suffix(">"))
-        {
-            return !is_primitive_or_builtin(inner);
-        }
+    if let Some(inner) = generic_inner(type_str, "Vec") {
+        return !is_primitive_or_builtin(inner);
     }
 
     // Option<Vec<T>> of nested struct.
@@ -326,10 +321,7 @@ fn is_nested_type(type_str: &str) -> bool {
 
     // Option<Map> with nested value.
     if type_str.starts_with("Option<HashMap<") || type_str.starts_with("Option<BTreeMap<") {
-        if let Some(inner) = type_str
-            .strip_prefix("Option<")
-            .and_then(|s| s.strip_suffix(">"))
-        {
+        if let Some(inner) = generic_inner(type_str, "Option") {
             if let Some((_, value_type)) = extract_map_types(inner) {
                 return !is_primitive_or_builtin(&value_type);
             }
@@ -773,10 +765,7 @@ fn generate_validate_field_path_arm(field: &Field) -> Option<proc_macro2::TokenS
 
 /// Returns the element type of `Vec<T>` / `Option<Vec<T>>`, if applicable.
 fn vec_element_type(type_str: &str) -> Option<String> {
-    if let Some(inner) = type_str
-        .strip_prefix("Vec<")
-        .and_then(|s| s.strip_suffix(">"))
-    {
+    if let Some(inner) = generic_inner(type_str, "Vec") {
         return Some(inner.to_string());
     }
     if let Some(inner) = type_str
@@ -887,16 +876,10 @@ fn is_primitive_or_builtin(type_str: &str) -> bool {
     if type_str == "Box<str>" {
         return true;
     }
-    if let Some(inner) = type_str
-        .strip_prefix("Vec<")
-        .and_then(|s| s.strip_suffix(">"))
-    {
+    if let Some(inner) = generic_inner(type_str, "Vec") {
         return is_primitive_or_builtin(inner);
     }
-    if let Some(inner) = type_str
-        .strip_prefix("HashSet<")
-        .and_then(|s| s.strip_suffix(">"))
-    {
+    if let Some(inner) = generic_inner(type_str, "HashSet") {
         if inner == "f32" || inner == "f64" {
             return false;
         }

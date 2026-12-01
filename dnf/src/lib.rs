@@ -6,6 +6,8 @@
 //! ## Quick Start
 //!
 //! ```rust
+//! # #[cfg(feature = "derive")]
+//! # {
 //! use dnf::{DnfEvaluable, DnfQuery, Op};
 //!
 //! #[derive(DnfEvaluable)]
@@ -18,6 +20,7 @@
 //!
 //! let user = User { age: 25, premium: false };
 //! assert!(query.evaluate(&user));
+//! # }
 //! ```
 //!
 //! ## Validation
@@ -26,6 +29,8 @@
 //! `false`. Use `validate()` to catch them early:
 //!
 //! ```rust
+//! # #[cfg(feature = "derive")]
+//! # {
 //! # use dnf::{DnfEvaluable, DnfQuery, Op};
 //! # #[derive(DnfEvaluable)]
 //! # struct User { age: u32 }
@@ -34,17 +39,21 @@
 //!     .validate::<User>()   // catches typos before build
 //!     .unwrap()
 //!     .build();
+//! # }
 //! ```
 //!
 //! Or use the parser, which validates automatically (requires the `parser` feature):
 //!
 //! ```rust
+//! # #[cfg(feature = "derive")]
+//! # {
 //! # use dnf::{DnfEvaluable, DnfQuery};
 //! # #[derive(DnfEvaluable)]
 //! # struct User { age: u32 }
 //! # #[cfg(feature = "parser")] {
 //! let query = DnfQuery::parse::<User>("age > 18").unwrap();
 //! assert_eq!(query.len(), 1);
+//! # }
 //! # }
 //! ```
 //!
@@ -69,6 +78,8 @@
 //! ## Collections & Range
 //!
 //! ```rust
+//! # #[cfg(feature = "derive")]
+//! # {
 //! use dnf::{DnfEvaluable, DnfQuery, Op, Value};
 //!
 //! #[derive(DnfEvaluable)]
@@ -78,6 +89,7 @@
 //!     .or(|c| c.and("tags", Op::CONTAINS, "rust"))
 //!     .or(|c| c.and("score", Op::BETWEEN, vec![60.0, 100.0]))
 //!     .build();
+//! # }
 //! ```
 //!
 //! ## Custom Operators
@@ -100,6 +112,8 @@
 //! | `HashMap` | N/A | `Value::at_key("k", "v")` |
 //!
 //! ```rust
+//! # #[cfg(feature = "derive")]
+//! # {
 //! use dnf::{DnfEvaluable, DnfQuery, Op};
 //!
 //! #[derive(DnfEvaluable)]
@@ -111,6 +125,7 @@
 //!     address: Address,
 //!     offices: Vec<Address>, // auto-detected
 //! }
+//! # }
 //! ```
 //!
 //! ## Derive Attributes
@@ -124,6 +139,8 @@
 //! ## Map Queries
 //!
 //! ```rust
+//! # #[cfg(feature = "derive")]
+//! # {
 //! use dnf::{DnfEvaluable, DnfQuery, Op, Value};
 //! use std::collections::HashMap;
 //!
@@ -133,6 +150,7 @@
 //! let q = DnfQuery::builder()
 //!     .or(|c| c.and("meta", Op::EQ, Value::at_key("author", "Alice")))
 //!     .build();
+//! # }
 //! ```
 //!
 //! | Operation | Code |
@@ -345,6 +363,8 @@ impl std::fmt::Display for FieldInfo {
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "derive")]
+/// # {
 /// use dnf::{DnfEvaluable, DnfQuery, Op};
 ///
 /// #[derive(DnfEvaluable)]
@@ -355,6 +375,7 @@ impl std::fmt::Display for FieldInfo {
 ///     .or(|c| c.and("age", Op::GTE, 18))
 ///     .build();
 /// assert!(query.evaluate(&user));
+/// # }
 /// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be evaluated against DNF queries",
@@ -371,6 +392,8 @@ pub trait DnfEvaluable {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, Op, Value};
     ///
     /// #[derive(DnfEvaluable)]
@@ -379,6 +402,7 @@ pub trait DnfEvaluable {
     /// let user = User { age: 30 };
     /// assert!(user.evaluate_field("age", &Op::GT, &Value::Uint(18)));
     /// assert!(!user.evaluate_field("missing", &Op::EQ, &Value::Uint(0)));
+    /// # }
     /// ```
     fn evaluate_field(&self, field_name: &str, operator: &Op, value: &Value) -> bool;
 
@@ -392,6 +416,8 @@ pub trait DnfEvaluable {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, Value};
     ///
     /// #[derive(DnfEvaluable)]
@@ -400,6 +426,7 @@ pub trait DnfEvaluable {
     /// let user = User { age: 30 };
     /// assert_eq!(user.field_value("age"), Some(Value::Uint(30)));
     /// assert_eq!(user.field_value("missing"), None);
+    /// # }
     /// ```
     fn field_value(&self, field_name: &str) -> Option<Value> {
         let _ = field_name;
@@ -414,6 +441,8 @@ pub trait DnfEvaluable {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::DnfEvaluable;
     ///
     /// #[derive(DnfEvaluable)]
@@ -421,6 +450,7 @@ pub trait DnfEvaluable {
     ///
     /// let names: Vec<_> = User::fields().map(|f| f.name()).collect();
     /// assert_eq!(names, vec!["age", "name"]);
+    /// # }
     /// ```
     fn fields() -> impl Iterator<Item = FieldInfo>;
 
@@ -439,6 +469,8 @@ pub trait DnfEvaluable {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "derive")]
+    /// # {
     /// use dnf::{DnfEvaluable, FieldKind};
     ///
     /// #[derive(DnfEvaluable)]
@@ -446,6 +478,7 @@ pub trait DnfEvaluable {
     ///
     /// assert_eq!(User::validate_field_path("age"), Some(FieldKind::Scalar));
     /// assert_eq!(User::validate_field_path("missing"), None);
+    /// # }
     /// ```
     fn validate_field_path(path: &str) -> Option<FieldKind> {
         let root = path.split_once('.').map_or(path, |(root, _)| root);

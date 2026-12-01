@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.2.4 - 2026-12-01
+
 ### Added
 
 - `FloatArray` in `ALL OF` / `ANY OF`.
@@ -24,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CONTAINS` / `STARTS WITH` / `ENDS WITH` accept cross-type scalar operands.
 - Empty conjunctions are kept and evaluate to `true`.
 - `Value::*Set` `Display` sorts elements for deterministic output.
-- MSRV 1.80, checked in CI.
+- MSRV 1.85, checked in CI.
 - Fewer allocations in membership ops, the tokenizer, and nested-collection eval.
 
 ### Removed

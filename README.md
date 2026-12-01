@@ -58,9 +58,9 @@ Or use the parser (requires the `parser` feature) — it validates field names a
 
 ```toml
 [dependencies]
-dnf = "0.2.3"                                       # derive only
-dnf = { version = "0.2.3", features = ["serde"] }   # + serialization
-dnf = { version = "0.2.3", features = ["parser"] }  # + string parsing
+dnf = "0.2.4"                                       # derive only
+dnf = { version = "0.2.4", features = ["serde"] }   # + serialization
+dnf = { version = "0.2.4", features = ["parser"] }  # + string parsing
 ```
 
 | Feature | What it does |
@@ -69,7 +69,7 @@ dnf = { version = "0.2.3", features = ["parser"] }  # + string parsing
 | `serde` | Serialization support (custom-operator registries are not serialized) |
 | `parser` | Parse queries from strings |
 
-Minimum supported Rust version: **1.80**.
+Minimum supported Rust version: **1.85**.
 
 ## Supported Types
 

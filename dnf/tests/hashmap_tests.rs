@@ -1,5 +1,7 @@
 //! Tests for HashMap field support in DNF queries.
 
+#![cfg(feature = "derive")]
+
 #[cfg(feature = "parser")]
 use dnf::QueryBuilder;
 use dnf::{DnfEvaluable, DnfQuery, FieldKind, Op, Value};

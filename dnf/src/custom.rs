@@ -185,13 +185,9 @@ impl OpRegistry {
     ///
     /// The order is unspecified.
     pub fn novalue_ops(&self) -> impl Iterator<Item = &str> {
-        self.ops.iter().filter_map(|(name, op)| {
-            if op.novalue {
-                Some(name.as_ref())
-            } else {
-                None
-            }
-        })
+        self.ops
+            .iter()
+            .filter_map(|(name, op)| op.novalue.then_some(name.as_ref()))
     }
 
     /// Merges `other` into this registry, returning `&mut Self` for chaining.

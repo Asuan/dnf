@@ -213,10 +213,8 @@ pub(crate) fn tokenize(
             '=' => {
                 if chars.peek().map(|(_, c)| *c) == Some('=') {
                     chars.next();
-                    push_token!(Token::Eq);
-                } else {
-                    push_token!(Token::Eq);
                 }
+                push_token!(Token::Eq);
             }
             '!' => {
                 if chars.peek().map(|(_, c)| *c) == Some('=') {
@@ -340,12 +338,7 @@ pub(crate) fn tokenize(
                 number.push(ch);
 
                 // A leading `-` must be followed by a digit.
-                if ch == '-'
-                    && !chars
-                        .peek()
-                        .map(|(_, c)| c.is_ascii_digit())
-                        .unwrap_or(false)
-                {
+                if ch == '-' && chars.peek().is_none_or(|(_, c)| !c.is_ascii_digit()) {
                     return Err(DnfError::InvalidNumber {
                         value: number,
                         position: pos,
@@ -371,11 +364,7 @@ pub(crate) fn tokenize(
                         number.push(c);
                         chars.next();
                         // A `.` must be followed by at least one digit (`1.`).
-                        if !chars
-                            .peek()
-                            .map(|(_, d)| d.is_ascii_digit())
-                            .unwrap_or(false)
-                        {
+                        if chars.peek().is_none_or(|(_, d)| !d.is_ascii_digit()) {
                             return Err(DnfError::InvalidNumber {
                                 value: number,
                                 position: dot_pos,
@@ -400,11 +389,7 @@ pub(crate) fn tokenize(
                             }
                         }
                         // At least one exponent digit is required.
-                        if !chars
-                            .peek()
-                            .map(|(_, d)| d.is_ascii_digit())
-                            .unwrap_or(false)
-                        {
+                        if chars.peek().is_none_or(|(_, d)| !d.is_ascii_digit()) {
                             return Err(DnfError::InvalidNumber {
                                 value: number,
                                 position: e_pos,

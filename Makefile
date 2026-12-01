@@ -30,7 +30,7 @@ help:
 	@echo "  make examples           - run all examples (they contain assertions)"
 	@echo "  make features           - run the feature combinations matrix"
 	@echo "  make bench              - cargo bench --all-features"
-	@echo "  make msrv               - check with Rust 1.80 (minimum supported rust version)"
+	@echo "  make msrv               - check with Rust 1.85 (minimum supported rust version)"
 	@echo "  make coverage           - cargo llvm-cov, produces lcov.info"
 	@echo "  make install-tools      - install cargo-llvm-cov"
 
@@ -82,7 +82,14 @@ features: feat-default feat-none feat-serde feat-derive feat-parser-derive
 feat-default:
 	$(CARGO) test -q --workspace
 
+# The minimal build is only meaningful if it does not transitively re-enable
+# `derive` (e.g. via dev-dependency feature unification), so assert the tree
+# contains no dnf-derive before testing.
 feat-none:
+	@if $(CARGO) tree -p dnf --no-default-features --edges normal | grep -q dnf-derive; then \
+		echo "error: minimal build still pulls in dnf-derive"; \
+		exit 1; \
+	fi
 	$(CARGO) test -q --workspace --no-default-features
 
 feat-serde:
@@ -105,7 +112,7 @@ bench:
 	$(CARGO) bench --all-features
 
 msrv:
-	$(CARGO) +1.80 check --workspace --all-targets --all-features
+	$(CARGO) +1.85 check --workspace --all-targets --all-features
 
 # -------------------------------------------------------------- housekeeping
 
